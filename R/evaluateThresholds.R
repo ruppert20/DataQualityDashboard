@@ -96,75 +96,29 @@
           checkResults[i, ]$cdmTableName,
           checkResults[i, ]$cdmFieldName
         )
-      } else if (checkResults[i, ]$checkLevel == "CONCEPT") {
-        if (is.na(checkResults[i, ]$unitConceptId) &&
-          grepl(",", checkResults[i, ]$conceptId)) {
-          thresholdFilter <- sprintf(
-            "conceptChecks$%s[conceptChecks$cdmTableName == '%s' &
-                                  conceptChecks$cdmFieldName == '%s' &
-                                  conceptChecks$conceptId == '%s']",
-            thresholdField,
-            checkResults[i, ]$cdmTableName,
-            checkResults[i, ]$cdmFieldName,
-            checkResults[i, ]$conceptId
-          )
-          notesFilter <- sprintf(
-            "conceptChecks$%s[conceptChecks$cdmTableName == '%s' &
-                                  conceptChecks$cdmFieldName == '%s' &
-                                  conceptChecks$conceptId == '%s']",
-            notesField,
-            checkResults[i, ]$cdmTableName,
-            checkResults[i, ]$cdmFieldName,
-            checkResults[i, ]$conceptId
-          )
-        } else if (is.na(checkResults[i, ]$unitConceptId) &&
-          !grepl(",", checkResults[i, ]$conceptId)) {
-          thresholdFilter <- sprintf(
-            "conceptChecks$%s[conceptChecks$cdmTableName == '%s' &
-                                  conceptChecks$cdmFieldName == '%s' &
-                                  conceptChecks$conceptId == %s]",
-            thresholdField,
-            checkResults[i, ]$cdmTableName,
-            checkResults[i, ]$cdmFieldName,
-            checkResults[i, ]$conceptId
-          )
-          notesFilter <- sprintf(
-            "conceptChecks$%s[conceptChecks$cdmTableName == '%s' &
-                                  conceptChecks$cdmFieldName == '%s' &
-                                  conceptChecks$conceptId == %s]",
-            notesField,
-            checkResults[i, ]$cdmTableName,
-            checkResults[i, ]$cdmFieldName,
-            checkResults[i, ]$conceptId
-          )
-        } else {
-          thresholdFilter <- sprintf(
-            "conceptChecks$%s[conceptChecks$cdmTableName == '%s' &
-                                  conceptChecks$cdmFieldName == '%s' &
-                                  conceptChecks$conceptId == %s &
-                                  conceptChecks$unitConceptId == '%s']",
-            thresholdField,
-            checkResults[i, ]$cdmTableName,
-            checkResults[i, ]$cdmFieldName,
-            checkResults[i, ]$conceptId,
-            as.integer(checkResults[i, ]$unitConceptId)
-          )
-          notesFilter <- sprintf(
-            "conceptChecks$%s[conceptChecks$cdmTableName == '%s' &
-                                  conceptChecks$cdmFieldName == '%s' &
-                                  conceptChecks$conceptId == %s &
-                                  conceptChecks$unitConceptId == '%s']",
-            notesField,
-            checkResults[i, ]$cdmTableName,
-            checkResults[i, ]$cdmFieldName,
-            checkResults[i, ]$conceptId,
-            as.integer(checkResults[i, ]$unitConceptId)
-          )
-        }
       }
 
-      thresholdValue <- eval(parse(text = thresholdFilter))
-      notesValue <- eval(parse(text = notesFilter))
+      if (checkResults[i, ]$checkLevel == "CONCEPT") {
+        thresholdValue <- .lookupConceptThreshold(
+          conceptChecks = conceptChecks,
+          column = thresholdField,
+          cdmTableName = checkResults[i, ]$cdmTableName,
+          cdmFieldName = checkResults[i, ]$cdmFieldName,
+          conceptId = checkResults[i, ]$conceptId,
+          unitConceptId = checkResults[i, ]$unitConceptId
+        )
+        notesValue <- .lookupConceptThreshold(
+          conceptChecks = conceptChecks,
+          column = notesField,
+          cdmTableName = checkResults[i, ]$cdmTableName,
+          cdmFieldName = checkResults[i, ]$cdmFieldName,
+          conceptId = checkResults[i, ]$conceptId,
+          unitConceptId = checkResults[i, ]$unitConceptId
+        )
+      } else {
+        thresholdValue <- eval(parse(text = thresholdFilter))
+        notesValue <- eval(parse(text = notesFilter))
+      }
 
       # Handle zero-length results (no matching row found in threshold file)
       if (length(thresholdValue) == 0) {
@@ -208,4 +162,63 @@
   }
 
   checkResults
+}
+
+#' Look up a value (e.g. a threshold or notes) for a concept-level check
+#'
+#' @description
+#' Finds the concept threshold row(s) matching a check result and returns the
+#' requested column. conceptId may be a single id or a comma-separated list; it
+#' is compared as text with whitespace removed. unitConceptId is compared
+#' numerically; when it is NA, only rows without a unit match.
+#'
+#' Several rows can share a key (for example one row carrying numericStats and
+#' another carrying plausibleValueLow for the same concept set), so the first
+#' non-missing value is returned.
+#'
+#' @param conceptChecks   A dataframe containing the concept checks
+#' @param column          Name of the column to return (e.g. "plausibleValueLowThreshold")
+#' @param cdmTableName    The CDM table name of the check
+#' @param cdmFieldName    The CDM field name of the check
+#' @param conceptId       The concept id, or comma-separated concept ids, of the check
+#' @param unitConceptId   The unit concept id of the check, or NA
+#'
+#' @return The first non-missing value of `column` among matching rows, or NA
+#'
+#' @keywords internal
+.lookupConceptThreshold <- function(conceptChecks,
+                                    column,
+                                    cdmTableName,
+                                    cdmFieldName,
+                                    conceptId,
+                                    unitConceptId) {
+  if (!column %in% colnames(conceptChecks)) {
+    return(NA)
+  }
+
+  normalizeIds <- function(x) gsub("[[:space:]]", "", as.character(x))
+  toUnit <- function(x) suppressWarnings(as.numeric(as.character(x)))
+
+  unit <- toUnit(unitConceptId)
+  rowUnits <- toUnit(conceptChecks$unitConceptId)
+
+  unitMatch <- if (length(unit) == 0 || is.na(unit)) {
+    is.na(rowUnits)
+  } else {
+    !is.na(rowUnits) & rowUnits == unit
+  }
+
+  matches <- toupper(conceptChecks$cdmTableName) == toupper(cdmTableName) &
+    toupper(conceptChecks$cdmFieldName) == toupper(cdmFieldName) &
+    normalizeIds(conceptChecks$conceptId) == normalizeIds(conceptId) &
+    unitMatch
+  matches[is.na(matches)] <- FALSE
+
+  values <- conceptChecks[[column]][matches]
+  values <- values[!is.na(values) & as.character(values) != ""]
+
+  if (length(values) == 0) {
+    return(NA)
+  }
+  values[[1]]
 }

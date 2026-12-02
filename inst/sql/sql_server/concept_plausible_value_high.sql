@@ -47,7 +47,7 @@ FROM
 				AND c.cohort_definition_id = @cohortDefinitionId
 		}
 		WHERE m.@cdmFieldName IN (@conceptId)
-			{@unitConceptId NOT IN ('NA', -1, FALSE, '')}?{
+			{'@unitConceptId' != '' & '@unitConceptId' != 'NA' & '@unitConceptId' != '-1'}?{
 				AND m.unit_concept_id IN (@unitConceptId)
 			}:{
 				AND m.unit_concept_id IS NULL
@@ -94,7 +94,7 @@ FROM
 			AND c.cohort_definition_id = @cohortDefinitionId
 	}
 	WHERE m.@cdmFieldName IN (@conceptId)
-		{@unitConceptId NOT IN ('NA', -1, FALSE, '')}?{
+		{'@unitConceptId' != '' & '@unitConceptId' != 'NA' & '@unitConceptId' != '-1'}?{
 			AND m.unit_concept_id IN (@unitConceptId)
 		}:{
 			AND m.unit_concept_id IS NULL

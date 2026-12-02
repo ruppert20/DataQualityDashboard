@@ -39,7 +39,7 @@ FROM @cdmDatabaseSchema.@cdmTableName m
 	}
 WHERE
 	m.@cdmFieldName IN (@conceptId)
-	{@unitConceptId NOT IN ('NA', -1, FALSE, '')}?{
+	{'@unitConceptId' != '' & '@unitConceptId' != 'NA' & '@unitConceptId' != '-1'}?{
 		AND m.unit_concept_id IN (@unitConceptId)
 	}
 	-- PersonDate filter: use date columns, intersection logic (COALESCE handles NULL end dates)

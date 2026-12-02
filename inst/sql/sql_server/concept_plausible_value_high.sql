@@ -4,7 +4,7 @@ CONCEPT LEVEL check:
 PLAUSIBLE_VALUE_HIGH - find any MEASUREMENT records that have VALUE_AS_NUMBER with non-null value > plausible high value
 
 Parameters used in this template:
-schema = @schema
+cdmDatabaseSchema = @cdmDatabaseSchema
 cdmTableName = @cdmTableName
 cdmFieldName = @cdmFieldName
 conceptId = @conceptId
@@ -40,7 +40,7 @@ FROM
 		/*violatedRowsBegin*/
 		SELECT 
 			m.* 
-		FROM @schema.@cdmTableName m
+		FROM @cdmDatabaseSchema.@cdmTableName m
 		{@cohort}?{
 			JOIN @cohortDatabaseSchema.@cohortTableName c
 				ON m.person_id = c.subject_id
@@ -87,7 +87,7 @@ FROM
 ( 
 	SELECT 
 		COUNT_BIG(*) AS num_rows
-	FROM @schema.@cdmTableName m
+	FROM @cdmDatabaseSchema.@cdmTableName m
 	{@cohort}?{
 		JOIN @cohortDatabaseSchema.@cohortTableName c
 			ON m.person_id = c.subject_id

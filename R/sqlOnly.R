@@ -236,44 +236,20 @@
         cdmTableName,
         cdmFieldName
       )
-    } else if (checkLevel == "CONCEPT") {
-      if (is.na(unitConceptId) &&
-        grepl(",", conceptId)) {
-        thresholdFilter <- sprintf(
-          "conceptChecks$%s[conceptChecks$cdmTableName == '%s' &
-                                  conceptChecks$cdmFieldName == '%s' &
-                                  conceptChecks$conceptId == '%s']",
-          thresholdField,
-          cdmTableName,
-          cdmFieldName,
-          conceptId
-        )
-      } else if (is.na(unitConceptId) &&
-        !grepl(",", conceptId)) {
-        thresholdFilter <- sprintf(
-          "conceptChecks$%s[conceptChecks$cdmTableName == '%s' &
-                                  conceptChecks$cdmFieldName == '%s' &
-                                  conceptChecks$conceptId == %s]",
-          thresholdField,
-          cdmTableName,
-          cdmFieldName,
-          conceptId
-        )
-      } else {
-        thresholdFilter <- sprintf(
-          "conceptChecks$%s[conceptChecks$cdmTableName == '%s' &
-                                  conceptChecks$cdmFieldName == '%s' &
-                                  conceptChecks$conceptId == %s &
-                                  conceptChecks$unitConceptId == '%s']",
-          thresholdField,
-          cdmTableName,
-          cdmFieldName,
-          conceptId,
-          as.integer(unitConceptId)
-        )
-      }
     }
-    thresholdValue <- eval(parse(text = thresholdFilter))
+
+    if (checkLevel == "CONCEPT") {
+      thresholdValue <- .lookupConceptThreshold(
+        conceptChecks = conceptChecks,
+        column = thresholdField,
+        cdmTableName = cdmTableName,
+        cdmFieldName = cdmFieldName,
+        conceptId = conceptId,
+        unitConceptId = unitConceptId
+      )
+    } else {
+      thresholdValue <- eval(parse(text = thresholdFilter))
+    }
   }
 
   # Need value of 0 for NA in generated SQL

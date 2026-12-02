@@ -4,7 +4,7 @@ CONCEPT LEVEL check:
 PLAUSIBLE_VALUE_HIGH - find any MEASUREMENT records that have VALUE_AS_NUMBER with non-null value > plausible high value
 
 Parameters used in this template:
-schema = @schema
+cdmDatabaseSchema = @cdmDatabaseSchema
 cdmTableName = @cdmTableName
 cdmFieldName = @cdmFieldName
 conceptId = @conceptId
@@ -40,14 +40,18 @@ FROM
 		/*violatedRowsBegin*/
 		SELECT 
 			m.* 
-		FROM @schema.@cdmTableName m
+		FROM @cdmDatabaseSchema.@cdmTableName m
 		{@cohort}?{
 			JOIN @cohortDatabaseSchema.@cohortTableName c
 				ON m.person_id = c.subject_id
 				AND c.cohort_definition_id = @cohortDefinitionId
 		}
-		WHERE m.@cdmFieldName = @conceptId
-			AND m.unit_concept_id = @unitConceptId
+		WHERE m.@cdmFieldName IN (@conceptId)
+			{@unitConceptId NOT IN ('NA', -1, FALSE, '')}?{
+				AND m.unit_concept_id IN (@unitConceptId)
+			}:{
+				AND m.unit_concept_id IS NULL
+			}
 			AND m.value_as_number IS NOT NULL
 			AND m.value_as_number > @plausibleValueHigh
 			{@cohort & @cohortFilterType == 'PersonDate' & @endDateColumn != ''}?{
@@ -83,14 +87,18 @@ FROM
 ( 
 	SELECT 
 		COUNT_BIG(*) AS num_rows
-	FROM @schema.@cdmTableName m
+	FROM @cdmDatabaseSchema.@cdmTableName m
 	{@cohort}?{
 		JOIN @cohortDatabaseSchema.@cohortTableName c
 			ON m.person_id = c.subject_id
 			AND c.cohort_definition_id = @cohortDefinitionId
 	}
-	WHERE m.@cdmFieldName = @conceptId
-		AND unit_concept_id = @unitConceptId
+	WHERE m.@cdmFieldName IN (@conceptId)
+		{@unitConceptId NOT IN ('NA', -1, FALSE, '')}?{
+			AND m.unit_concept_id IN (@unitConceptId)
+		}:{
+			AND m.unit_concept_id IS NULL
+		}
 		AND value_as_number IS NOT NULL
 		{@cohort & @cohortFilterType == 'PersonDate' & @endDateColumn != ''}?{
 			AND m.@dateColumn <= c.cohort_end_date

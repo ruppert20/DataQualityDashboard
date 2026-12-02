@@ -14,18 +14,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-#' Determines if all checks are present expected to calculate the 'Not Applicable' status
-#'
-#' @param checkResults A dataframe containing the results of the data quality checks
-#'
-#' @return A logical value indicating whether all required checks are present
-#'
-#' @keywords internal
-.hasNAchecks <- function(checkResults) {
-  checkNames <- unique(checkResults$checkName)
-  return(.containsNAchecks(checkNames))
-}
-
 #' Determines if all checks required for 'Not Applicable' status are in the checkNames
 #'
 #' @param checkNames A character vector of check names
@@ -193,7 +181,7 @@
   for (i in seq_len(nrow(checkResults))) {
     # Special rule for measureConditionEraCompleteness, which should be notApplicable if CONDITION_OCCURRENCE is empty
     if (checkResults[i, "checkName"] == "measureConditionEraCompleteness") {
-      if (conditionOccurrenceIsMissing || conditionOccurrenceIsEmpty) {
+      if (isTRUE(any(conditionOccurrenceIsMissing)) || isTRUE(any(conditionOccurrenceIsEmpty))) {
         checkResults$notApplicable[i] <- 1
         checkResults$notApplicableReason[i] <- "Table CONDITION_OCCURRENCE is empty."
       } else {

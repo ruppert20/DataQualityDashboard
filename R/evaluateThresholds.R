@@ -157,9 +157,10 @@
     }
   }
 
-  if (.hasNAchecks(checkResults)) {
-    checkResults <- .calculateNotApplicableStatus(checkResults)
-  }
+  # Always run: it sets `passed`, and concept-level checks with an empty
+  # denominator can be marked Not Applicable from their own row. Table/field
+  # rules only apply when cdmTable, cdmField and measureValueCompleteness ran.
+  checkResults <- .calculateNotApplicableStatus(checkResults)
 
   checkResults
 }

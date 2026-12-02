@@ -29,6 +29,23 @@
                                 tableChecks,
                                 fieldChecks,
                                 conceptChecks) {
+  
+  # Short-circuit when the pipeline produced no result rows (e.g. every
+  # selected check description filtered the threshold CSVs to zero rows).
+  # `$<- 0` on a zero-row frame errors with "replacement has 1 row, data has
+  # 0"; using [[<-]] with length-0 vectors attaches the expected columns in
+  # the empty shape so downstream code can run.
+  if (nrow(checkResults) == 0) {
+    checkResults[["failed"]] <- integer(0)
+    checkResults[["passed"]] <- integer(0)
+    checkResults[["isError"]] <- integer(0)
+    checkResults[["notApplicable"]] <- integer(0)
+    checkResults[["notApplicableReason"]] <- character(0)
+    checkResults[["thresholdValue"]] <- numeric(0)
+    checkResults[["notesValue"]] <- character(0)
+    return(checkResults)
+  }
+
   checkResults$failed <- 0
   checkResults$passed <- 0
   checkResults$isError <- 0

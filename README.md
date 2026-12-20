@@ -46,9 +46,9 @@ Features
 - Analyzes data in the OMOP Common Data Model format for all data checks
 - Produces a set of data check results with supplemental investigation assets
 - Supports cohort-based analysis with configurable date filtering (`PersonOnly`, `PersonDate`, `PersonDateTime`)
-- Concept-level statistics checks (numeric distributions, concept census) with memory-efficient Andromeda-based data streaming
+- Concept-level statistics checks (numeric distributions, concept census) whose raw rows are cached in Andromeda and summarized in R, keeping aggregation work off the CDM database
 - Per-concept SQL filter support via `additionalSQLFilters` in concept-level threshold CSVs
-- Automated temporal drift analysis for numeric concepts (PSI, Wasserstein, Jensen-Shannon divergence vs. origin and rolling-regime baselines; Bayesian changepoint regime detection with per-regime duration). See the [DataDrift vignette](vignettes/DataDrift.rmd) for interpretation and output schema.
+- Automated temporal drift analysis for numeric concepts: non-parametric change-point segmentation of monthly medians (`changepoint.np`, PELT), PSI, Wasserstein-1 and Jensen-Shannon divergence against first-regime and current-regime baselines, a Hampel outlier flag for single months, and rule-based pattern classification. See the [DataDrift vignette](vignettes/DataDrift.rmd) for methods, interpretation and output schema.
 
 Data Requirements
 =================
@@ -75,7 +75,7 @@ DataQualityDashboard is an R package
 
 System Requirements
 ===================
-Requires R (version 3.2.2 or higher). Requires [DatabaseConnector](https://github.com/OHDSI/DatabaseConnector) (version 2.0.2 or higher). The concept-level statistics checks use [Andromeda](https://github.com/OHDSI/Andromeda) to stream large query results to disk rather than holding them in memory.
+Requires R (version 3.2.2 or higher). Requires [DatabaseConnector](https://github.com/OHDSI/DatabaseConnector) (version 6.0.0 or higher). The concept-level statistics checks require [Andromeda](https://github.com/OHDSI/Andromeda) version 1.0.0 or higher (the DuckDB-backed releases): query results are streamed into an on-disk Andromeda cache, then collected into R memory to compute the summary statistics and drift metrics, so the R session must be able to hold the largest single check's rows.
 
 A variety of database platforms are supported, as documented [here](https://ohdsi.github.io/Hades/supportedPlatforms.html). 
 

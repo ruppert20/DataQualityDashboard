@@ -36,8 +36,9 @@ executeDqChecks(
   conceptCheckThresholdLoc = "default",
   computeDrift = TRUE,
   minRegimeMonths = 3,
+  maxOriginPoolSize = 5e+05,
   resume = TRUE,
-  driftMemoryBudgetMB = "auto",
+  driftMemoryBudgetMB = Inf,
   driftLogLevel = "normal"
 )
 }
@@ -90,8 +91,11 @@ with the fields cohort_definition_id and subject_id.}
 \item{cohortFilterType}{How to filter records by cohort dates. Options are:
 - "PersonOnly": Filter only by person_id (no date filtering)
 - "PersonDate": Filter by person_id AND date columns within cohort period
-- "PersonDateTime": Filter by person_id AND datetime columns within cohort period
-Default is "PersonOnly".}
+- "PersonDateTime": Filter by person_id AND record start/end datetimes against cohort_start_datetime / cohort_end_datetime;
+  records with a NULL start datetime are excluded. Falls back to the "PersonDate" comparison, with a warning, when the CDM table has no datetime columns or the
+  cohort table's cohort_start_datetime / cohort_end_datetime are missing or not populated for every row of the cohort. With sqlOnly = TRUE the database is not
+  inspected and datetime comparisons are generated as requested.
+Default is "PersonOnly". Applies to the concept-level checks; see the DqdForCohorts vignette.}
 
 \item{tablesToExclude}{(OPTIONAL) Choose which CDM tables to exclude from the execution.}
 
@@ -103,13 +107,15 @@ Default is "PersonOnly".}
 
 \item{conceptCheckThresholdLoc}{The location of the threshold file for evaluating the concept checks. If not specified the default thresholds will be applied.}
 
-\item{computeDrift}{Boolean to enable per-concept temporal data drift analysis (PSI, Wasserstein, JSD vs. origin and current-regime baselines; bcp regime detection) on numeric checks. Adds three CSVs alongside the existing numeric stats outputs. Default is TRUE.}
+\item{computeDrift}{Boolean to enable the temporal data-drift analysis on numeric checks. Emits per (concept, unit) and pooled bucket-by-unit rows containing PSI, Wasserstein-1, and JSD against both the first-regime baseline and the current-regime baseline; non-parametric PELT change-point segmentation on monthly medians via changepoint.np; and a Hampel-filter outlier flag on monthly means. Adds three CSVs alongside the existing numeric stats outputs. Default TRUE.}
 
-\item{minRegimeMonths}{Minimum months a bcp-detected segment must span to count as a real regime. Shorter segments are merged into an adjacent regime and the affected months are flagged as anomalies instead. Default is 3.}
+\item{minRegimeMonths}{Minimum months required for a regime, enforced natively by changepoint.np during segmentation (minseglen). Default is 3.}
+
+\item{maxOriginPoolSize}{Maximum number of values kept in the origin reference pool used by each per-month Wasserstein/PSI/JSD comparison. When the first regime holds more values than this, a single reproducibly-seeded random subsample without replacement is drawn once per (concept, unit) group and used as the reference for every subsequent monthly comparison in that group. Wasserstein-1 in one dimension converges quickly enough that the subsample is within a few percent of the full-pool value for typical measurement distributions; capping proportionally reduces the per-month O(m + n) cost. Pass `Inf` to disable capping. Default is 500000.}
 
 \item{resume}{Boolean controlling whether numeric-check Andromeda cache files are reused when present. TRUE (default) reuses cached raw pulls to save warehouse time on re-runs. Set FALSE to force fresh SQL execution.}
 
-\item{driftMemoryBudgetMB}{Memory budget (in MB) for the drift computation, used to decide when to subsample months for concepts too large to fit in RAM. Accepts `"auto"` (default, detects free system memory and reserves 25% divided by `numThreads`), a numeric MB value (divided by `numThreads` for per-worker share), or `Inf` to disable subsampling. When subsampling occurs, per-concept summary rows record `subsampled_any`, `pct_obs_used`, `subsample_cap_per_month`, and per-month rows record both `n_obs` (original) and `n_obs_used`.}
+\item{driftMemoryBudgetMB}{Memory budget (in MB) that bounds the size of the per-month value lists built by the drift computation; months of very high-volume concepts are randomly subsampled to fit. The raw query result is already held in R memory when drift runs, so this limits drift's additional working set, not the total. Accepts `Inf` (default; no subsampling, so results do not depend on the machine), a numeric MB value (divided by `numThreads` for per-worker share), or `"auto"` (uses 25% of the free system memory detected at start-up, divided by `numThreads`; results then depend on the memory available at run time). Subsamples are seeded per (concept, unit, month), so a given budget gives reproducible results. When subsampling occurs, per-concept summary rows record `subsampled_any`, `pct_obs_used`, `n_months_subsampled`, `subsample_cap_big_months`, and per-month rows record both `n_obs` (original) and `n_obs_used`.}
 
 \item{driftLogLevel}{Verbosity of drift-computation log output. `"quiet"` emits only the per-concept summary line + abort reasons + errors (roughly 1 line per concept, plus 2 for the whole run). `"normal"` (default) also emits phase-level progress inside each concept (~10 lines per concept, matches pre-2.9.1 behavior). `"verbose"` reserved for future per-call diagnostics.}
 }

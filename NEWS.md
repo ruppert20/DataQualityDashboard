@@ -1,93 +1,92 @@
 DataQualityDashboard 2.9.0
 ==========================
-This release adds automated **temporal data drift analysis** as an extension of
-the numeric_stats check. When enabled (default), each numeric CDM field / concept /
-unit combination is analyzed for distributional change over time using PSI,
-Wasserstein-1, and Jensen-Shannon divergence against both a fixed origin
-baseline and a rolling "current regime" baseline. Bayesian changepoint
-detection (`bcp`) identifies regime boundaries and their durations, and
-per-month drift scores are flagged as anomalies when they exceed threshold.
+This release adds concept-level statistics checks, cohort date filtering,
+per-concept SQL filters, and automated **temporal data drift analysis** for
+numeric concepts.
 
-- New `computeDrift` parameter on `executeDqChecks()` (default `TRUE`); set to
-  `FALSE` to skip drift computation without disabling numeric_stats.
-- Three new CSVs are produced alongside each `_stats.csv`:
-  `_drift_monthly.csv` (per concept/unit/month), `_drift_summary.csv`
-  (per concept/unit with regime change months, regime durations, anomalies),
-  and `_drift_histogram.csv` (per concept/unit/month/bin for drill-down).
-- No additional warehouse queries: drift reuses the same Andromeda cache that
-  numeric_stats already streams from the CDM, so runtime impact is measured
-  entirely in local R computation.
-- New Imports: `bcp`, `philentropy`, `transport`.
-- See the `DataDrift` vignette for output schemas, threshold guidance, and
-  interpretation of regime durations vs. anomalies.
-- **Automated pattern classification**: every concept-unit series receives a
-  `pattern_type` label (one of `stable`, `bimodal_change`, `seasonal`,
-  `transient_anomalies`, `scale_shift`, `tail_shift`, `location_shift`,
-  `monotonic_trend`, `step_change`, `gradual_drift`) plus `pattern_tags`
-  listing all matching rules. Enables auto-selection of drill-down charts.
-- **Trend & seasonality tests**: Mann-Kendall on the monthly mean and PSI
-  series (`trend_tau_mean`, `trend_pvalue_mean`, `trend_tau_psi`,
-  `trend_pvalue_psi`), lag-12 autocorrelation for annual cycles
-  (`seasonality_acf_lag12`, `seasonality_significant`), and Hartigan's dip
-  test for bimodality on origin and current regimes.
-- **Priority score**: `max(psi_origin, psi_current) × log10(1 + total_n_obs)`
-  in the summary as a single sortable metric combining magnitude and
-  data volume — puts the most-impactful concepts at the top of the
-  dashboard.
-- Additional Imports: `Kendall`, `diptest`.
-- **`minRegimeMonths` parameter** on `executeDqChecks()` (default 3):
-  minimum duration for a bcp-detected segment to count as a real regime.
-  Shorter segments are merged into an adjacent regime and their months
-  are flagged as anomalies instead. Prevents noisy 1-month "regimes"
-  from cluttering the regime-change list while still surfacing the
-  transient months via `is_anomaly`. Set to `1` to disable merging.
-- **`resume` parameter** on `executeDqChecks()` (default `TRUE`): promoted
-  from an internal-only default to a public parameter. Controls whether
-  Andromeda cache files from previous numeric-check runs are reused,
-  letting users iterate on drift parameters without re-executing SQL.
-- **Memory-adaptive per-month subsampling** for drift on very high-volume
-  concepts (tens of millions of observations). Prevents fatal R crashes
-  from `transport::wasserstein1d` running out of memory. Controlled by
-  `driftMemoryBudgetMB` on `executeDqChecks()`:
-  - `"auto"` (default) — detect free memory via `/proc/meminfo` (Linux),
-    `vm_stat` (macOS), or `wmic` (Windows) and reserve 25% divided by
-    `numThreads`.
-  - Numeric MB value — explicit budget divided by `numThreads`.
-  - `Inf` — disable subsampling (preserves pre-2.9 behavior).
+Concept-level statistics checks
+- New `numericStats` and `conceptStats` concept-level checks, enabled per
+  row of the concept-level threshold CSV. The raw rows of the concept set are
+  streamed into an Andromeda cache file and summarized in R, so aggregation
+  work does not run on the CDM database. Outputs per check, named
+  `<conceptName>_<cdmTable>_<checkName>_<suffix>.csv`: `_stats.csv`,
+  `_value_as_concept_stats.csv` and `_numeric_time_stats.csv`
+  (`numericStats`), `_stats.csv` and `_concept_time_stats.csv`
+  (`conceptStats`). At the end of a run, the files written during that run
+  are combined into `aggregated_stats.csv`,
+  `aggregated_value_as_concept_stats.csv` and `aggregated_concept_stats.csv`.
+- Monthly statistics, drift and `min_date` / `max_date` use the record's date
+  column; the datetime is returned as stored. Visit counts ignore NULL
+  `visit_occurrence_id`.
+- These checks always report as passed; their results are the CSV files.
+- New `resume` parameter on `executeDqChecks()` (default `TRUE`): reuse the
+  per-check Andromeda cache files of an earlier run instead of re-running the
+  queries. Delete the `.andromeda` files after changing the SQL, concept set,
+  cohort or filters.
+- Concept-level rows for the IC3 variable set (vital signs, labs, ventilator
+  settings, transfusions, scores, comorbidities, smoking status) with
+  plausible value bounds.
 
-  Per-month cap = `floor(budget / (8 * safetyFactor) / n_months)`,
-  scaling with series length (a 6-month series gets a much larger cap
-  than a 20-year one). Cap is floored at `minMonthObs` so subsampling
-  never demotes a month to insufficient-data.
+Cohorts and filters
+- New `cohortFilterType` parameter on `executeDqChecks()`: `"PersonOnly"`
+  (default), `"PersonDate"` or `"PersonDateTime"` to restrict records to the
+  cohort periods. `"PersonDateTime"` compares record start/end datetimes with
+  the cohort datetimes. It falls back to comparing dates, with a warning,
+  when the CDM table has no datetime columns or the cohort's
+  `cohort_start_datetime` / `cohort_end_datetime` are missing or not
+  populated for every cohort row. In `sqlOnly` mode the requested mode is
+  used as given. Date columns per table are configured in
+  `inst/csv/OMOP_CDMv*_Date_Columns.csv`.
+- Table and field names are matched case-insensitively when assigning the Not
+  Applicable status and when applying `tablesToExclude`.
+- New `additionalSQLFilters` column in the concept-level threshold CSVs; the
+  filter is added to the WHERE clause as `AND (m.<filter>)`.
+- `plausibleValueLow` / `plausibleValueHigh` accept a comma-separated list of
+  concept ids. Rows without a unit check records whose `unit_concept_id` is
+  NULL or 0.
 
-  Outputs annotate the impact: `n_obs_used` (per month) alongside `n_obs`
-  (original), plus summary columns `subsampled_any`, `pct_obs_used`,
-  `total_obs_original`, `total_obs_used`, `total_obs_excluded`,
-  `memory_budget_mb`, `subsample_cap_per_month`. When no subsampling
-  occurs, `pct_obs_used == 100` and `subsampled_any == FALSE`.
+Temporal drift analysis
+- New `computeDrift` parameter on `executeDqChecks()` (default `TRUE`). Each
+  `numericStats` check analyzes every (concept, unit) group, plus pooled
+  `<conceptName>_<cdmTable>_overall` groups per unit, using the rows already
+  cached for the check (no additional database queries):
+  - regimes from non-parametric PELT change-point segmentation of the monthly
+    medians (`changepoint.np`), with minimum regime length `minRegimeMonths`
+    (default 3);
+  - PSI, Wasserstein-1 and Jensen-Shannon divergence of each month against
+    the first regime (origin) and against the month's own regime;
+  - Hampel-filter flag for single outlying months (`is_extreme_month`);
+  - anomaly flag: PSI against the current regime above 0.25, or Wasserstein
+    against the origin above a data-driven threshold;
+  - Mann-Kendall trend tests, lag-12 seasonality, Hartigan's dip test,
+    first-to-last regime deltas, a priority score, and a rule-based
+    `pattern_type` (`stable`, `bimodal_change`, `seasonal`,
+    `transient_anomalies`, `scale_shift`, `tail_shift`, `location_shift`,
+    `monotonic_trend`, `step_change`, `gradual_drift`).
+- Outputs per check: `_drift_monthly.csv`, `_drift_summary.csv` and
+  `_drift_histogram.csv`.
+- New `maxOriginPoolSize` parameter (default 500000): cap on the origin and
+  current-regime reference pools, using a seeded subsample.
+- New `driftMemoryBudgetMB` parameter (default `Inf`, no subsampling): a
+  number of MB or `"auto"` enables memory-adaptive, seeded per-month
+  subsampling of very large concepts. Outputs record `n_obs_used`,
+  `pct_obs_used` and related columns.
+- New `driftLogLevel` parameter (`"quiet"`, `"normal"`, `"verbose"`). Drift
+  log lines are prefixed `[drift/<concept>/<unit>]`.
+- Drift sampling uses its own seeds and restores the caller's random-number
+  state.
+- A drift failure is logged and does not fail the `numericStats` check.
+- See the `DataDrift` vignette for methods, output schemas and
+  interpretation.
 
-  Effect on statistics: PSI and JSD unaffected (both converge quickly
-  in histogram space); Wasserstein-1 within ~5% at typical caps; bcp
-  regime detection, Mann-Kendall, and ACF unaffected (all operate on
-  monthly mean/SD, not raw values).
-- **Reproducibility banner** at the top of every run's log: DQD version,
-  R version, platform, timestamp with timezone, available memory,
-  resolved drift memory budget, and every non-sensitive input parameter
-  passed to `executeDqChecks()`. `connectionDetails` is deliberately
-  omitted (may hold credentials); only its `$dbms` field is included
-  because it drives SQL dialect translation and does not identify a
-  specific server.
-- **Stage-by-stage drift logging** prefixed with `[drift/<concept>/<unit>]`
-  so operators can `grep '\[drift'` to trace all drift activity or
-  narrow to a single concept. Every major phase logs entry, elapsed
-  seconds, and either "complete" or the specific abort reason
-  (insufficient months, insufficient baseline, etc.). Each concept ends
-  with a summary line showing R heap usage now vs. peak-during-concept
-  and the subsampling fraction. On error, the C++ wrappers
-  (`transport::wasserstein1d`, `philentropy::JSD`, `diptest::dip.test`)
-  log the specific call context (concept, unit, month, input sizes)
-  before returning NA — so a segfault-adjacent failure identifies
-  exactly which comparison died.
+Other
+- Reproducibility banner at the start of each run's log: DQD and R versions,
+  platform, time zone, available memory, resolved drift memory budget and all
+  input parameters except `connectionDetails` (only its `dbms` is logged).
+- The Not Applicable status is always calculated.
+- New Imports: `changepoint`, `changepoint.np`, `philentropy`, `transport`,
+  `Kendall`, `diptest`. Minimum versions: `DatabaseConnector` 6.0.0,
+  `Andromeda` 1.0.0.
 
 DataQualityDashboard 2.8.3
 ==========================

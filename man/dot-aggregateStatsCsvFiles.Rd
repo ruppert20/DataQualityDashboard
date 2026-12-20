@@ -4,13 +4,26 @@
 \alias{.aggregateStatsCsvFiles}
 \title{Internal function to aggregate stats CSV files}
 \usage{
-.aggregateStatsCsvFiles(outputFolder)
+.aggregateStatsCsvFiles(outputFolder, since = NULL)
 }
 \arguments{
 \item{outputFolder}{The folder containing the individual stats CSV files}
+
+\item{since}{A POSIXct time; only files modified at or after this
+time are aggregated. NULL includes every matching file.}
 }
 \description{
-Combines individual *_stats.csv and *_value_as_concept_stats.csv files
-into aggregated files for easier analysis.
+Combines the per-check stats CSVs written during this run into one file per
+output type. Per-check files are named
+`<conceptName>_<cdmTable>_<checkName>_<suffix>.csv` (see `.processCheck`),
+so each file is assigned by its check name and suffix rather than by
+inspecting its contents:
+  * `*_numericStats_stats.csv`                  -> `aggregated_stats.csv`
+  * `*_numericStats_value_as_concept_stats.csv` -> `aggregated_value_as_concept_stats.csv`
+  * `*_conceptStats_stats.csv`                  -> `aggregated_concept_stats.csv`
+}
+\details{
+Only files modified at or after `since` are included, so outputs left in the
+folder by earlier runs (for example with a different cohort) are ignored.
 }
 \keyword{internal}

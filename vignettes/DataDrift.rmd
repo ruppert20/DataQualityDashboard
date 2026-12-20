@@ -17,475 +17,480 @@ vignette: >
 
 # Overview
 
-The `computeDrift` extension runs alongside the existing numeric_stats check
-and analyzes how the distribution of `value_as_number` changes over time for
-every (concept, unit) combination. The goal is to move data quality checks
-beyond pass/fail thresholds toward automated pattern detection — identifying
-when a data source starts to drift, whether the drift is a transient anomaly
-or a persistent baseline shift, and quantifying the magnitude of change.
+The drift extension runs inside every `numericStats` check and analyzes how
+the distribution of `value_as_number` changes over time. It answers three
+questions for each concept and unit:
 
-Drift is enabled by default via the `computeDrift = TRUE` argument on
-`executeDqChecks()`. It reuses the same collected Andromeda frame that
-numeric_stats already streams from the CDM, so **no additional warehouse
-queries are issued** — the incremental cost is local R computation only.
+1. **When did the distribution change persistently?** Non-parametric
+   change-point segmentation of the monthly medians splits the series into
+   *regimes*.
+2. **Which single months look wrong?** A Hampel filter flags months whose
+   mean is far from its neighbours (*extreme months*), and an anomaly rule
+   flags months that diverge from their regime or from the first regime
+   (*anomalies*).
+3. **What kind of change is it?** Distributional metrics (PSI,
+   Wasserstein-1, Jensen-Shannon divergence), trend, seasonality and
+   bimodality tests feed a rule-based classifier that assigns a
+   `pattern_type`.
 
-To disable:
+Drift is enabled by default via `computeDrift = TRUE` on
+`executeDqChecks()`. It reuses the rows that `numericStats` already pulled
+into its Andromeda cache, so **no additional database queries are issued**;
+the extra cost is local R computation only. A failure inside the drift
+computation is logged and does not fail the `numericStats` check.
 
 ```r
-executeDqChecks(..., computeDrift = FALSE)
+executeDqChecks(..., computeDrift = FALSE)   # disable drift
 ```
 
-Three user-facing tuning parameters live on `executeDqChecks()`:
+## Parameters
 
-- `computeDrift` (default `TRUE`) — toggle the whole drift extension.
-- `minRegimeMonths` (default `3`) — minimum duration for a bcp-detected
-  segment to count as a real regime. Shorter segments are merged into an
-  adjacent regime and their months are flagged as anomalies instead. Raise
-  this to collapse short instability periods into "anomaly" territory;
-  lower to `1` to disable merging and expose every bcp posterior spike as
-  its own regime.
-- `resume` (default `TRUE`) — reuse the Andromeda cache from a previous
-  run of the same numeric check. Since drift shares the same collected
-  frame as `numeric_stats`, this means iterating on drift parameters (e.g.,
-  changing `minRegimeMonths`) does not re-hit the warehouse — the R-side
-  computation just replays against the cached rows. Set `FALSE` to force
-  a fresh SQL pull.
-- `driftMemoryBudgetMB` (default `"auto"`) — controls memory-adaptive
-  per-month subsampling for very high-volume concepts. See the
-  **Memory-adaptive subsampling** section below for the full picture.
-  Accepts `"auto"` (detect free system memory, reserve 25% divided by
-  `numThreads`), a numeric MB value (also divided by `numThreads` for the
-  per-worker share), or `Inf` to disable subsampling.
+Parameters exposed on `executeDqChecks()`:
 
-# Memory-adaptive subsampling
+| Parameter | Default | Meaning |
+| --- | --- | --- |
+| `computeDrift` | `TRUE` | Toggle the drift extension. |
+| `minRegimeMonths` | `3` | Minimum regime length, in eligible months, enforced during segmentation (`minseglen` of `changepoint.np::cpt.np`). |
+| `maxOriginPoolSize` | `500000` | Maximum number of values kept in the origin pool and in each current-regime pool. Larger pools are replaced by a seeded random subsample. `Inf` disables capping. |
+| `driftMemoryBudgetMB` | `Inf` | Memory budget for the per-month value lists. `Inf` disables subsampling; a number (MB) or `"auto"` enables it. See *Memory-adaptive subsampling*. |
+| `driftLogLevel` | `"normal"` | `"quiet"` logs one summary line per group plus abort reasons and errors; `"normal"` adds phase-level progress; `"verbose"` is reserved. |
+| `resume` | `TRUE` | Reuse the `numericStats` Andromeda cache when present. Re-running with different drift parameters then replays against the cached rows without querying the database. |
 
-Drift materializes a list-column of raw values per month so it can compute
-Wasserstein-1, dip-test, and pooled regime baselines. For most concepts
-that costs a few tens of MB; for very high-volume concepts (tens of
-millions of observations) the peak footprint — list-column + pipeline
-copies + `transport::wasserstein1d` sort buffers — can push a single
-concept past the OS memory limit and crash R with a fatal error.
+The remaining settings are arguments of the internal function
+`.computeDrift()` and are not exposed on `executeDqChecks()`. Changing them
+requires calling `.computeDrift()` directly on a collected query result:
 
-The `driftMemoryBudgetMB` parameter defends against this. On each
-concept-unit group, `.driftForGroup()`:
-
-1. Probes free system memory via `/proc/meminfo` (Linux), `vm_stat`
-   (macOS), or `wmic FreePhysicalMemory` (Windows). Divides by
-   `numThreads` so parallel workers share the budget fairly.
-2. Converts the byte budget into a total-value budget:
-   `allowed = budget_bytes / (8 * safetyFactor)`.
-   The safety factor (default 5) accounts for dplyr's intermediate
-   copies, Wasserstein's internal buffers, and per-row data.frame
-   overhead. `8` is the byte size of a double.
-3. **Adaptive redistribution.** Rather than dividing `allowed` uniformly
-   across all `n_months` (which wastes allocation on months that don't
-   need it), an iterative pass identifies "small" months whose observation
-   count already fits under the current fair share. Their unused budget
-   is redistributed to the remaining "big" months, and the fair share is
-   recomputed. This continues until every remaining month exceeds the
-   share — at which point they all share the leftover equally.
-4. Small months (those below the fair share) are left **completely
-   untouched**. Big months are subsampled via base-R `sample()` to the
-   shared cap. The cap is floored at `minMonthObs` so subsampling can
-   never demote a month into the insufficient-data category.
-
-**Worked example.** Budget 10 MB, safety=5, 24 months where 6 have only
-40 obs and 18 have 2M obs each:
-
-- `allowed = 10 * 1024² / (8 * 5) = 262,144` values total
-- First-pass fair share = `262,144 / 24 ≈ 10,922`
-- The 6 small months (40 obs each) are promoted — they use `6 * 40 = 240`
-- Remaining budget = `262,144 - 240 = 261,904` for 18 big months
-- Big cap = `⌊261,904 / 18⌋ = 14,550`
-
-So the 6 small months keep all 40 observations; the 18 big months each get
-14,550 observations. Under the old uniform algorithm they would have been
-capped at 10,922 — the adaptive version gives them **~33% more samples**
-with the same memory ceiling.
-
-The output records exactly what happened. Every per-month row carries
-`n_obs` (original) and `n_obs_used` (post-subsample), and every
-per-concept summary row records `subsampled_any`, `pct_obs_used`,
-`total_obs_original`, `total_obs_used`, `total_obs_excluded`,
-`memory_budget_mb`, and `subsample_cap_per_month`. When nothing was
-subsampled, `pct_obs_used == 100` and `subsampled_any == FALSE`.
-
-## Effect on the statistics
-
-- **PSI, JSD** — unchanged in expectation. Both are computed on the
-  10-quantile histogram; bin proportions converge very quickly with
-  sample size. Empirically, 10× subsampling shifts PSI by < 0.1.
-- **Wasserstein-1** — converges as `O(1/√N)`; expected precision at
-  the default cap for a 20-year monthly series is < 5% error.
-- **bcp regime detection, Mann-Kendall, ACF** — operate on the monthly
-  mean/SD series, not raw values. Unaffected.
-- **Hartigan dip test** — mildly less sensitive at small caps, but
-  100K samples is well past the point where the dip test converges.
-
-## When to override the default
-
-- Institution provides fixed high memory allocations (64 GB+, few
-  concurrent DQD runs): set `driftMemoryBudgetMB = Inf` to disable
-  subsampling and get exact Wasserstein.
-- Memory-constrained shared environment: set an explicit value (e.g.,
-  `driftMemoryBudgetMB = 500`) so drift is guaranteed to fit even if
-  auto-detection over-reports available memory (some cgroup-limited
-  containers report host memory).
-- Manually tune the safety factor: not exposed as a top-level
-  parameter — the default `5` accounts for observed peak usage. If a
-  concept still crashes, the first move is lowering
-  `driftMemoryBudgetMB`, not raising the safety factor.
+| Argument | Default | Meaning |
+| --- | --- | --- |
+| `minMonthObs` | `30` | Months with fewer non-missing values are `insufficient_data`. |
+| `nBins` | `10` | Requested number of quantile bins for PSI and JSD. |
+| `changepointPenalty` | `"MBIC"` | Penalty passed to `changepoint.np::cpt.np`. |
+| `driftPsiThreshold` | `0.25` | PSI threshold of the anomaly rule. |
+| `wassersteinAnomalyMultiplier` | `3` | Multiplier of the data-driven Wasserstein threshold. |
+| `hampelWindowMonths` | `6` | Half-width of the Hampel window, in eligible months. |
+| `hampelThreshold` | `3.5` | Hampel threshold, in scaled-MAD units. |
+| `safetyFactor` | `5` | Overhead multiplier used by memory-adaptive subsampling. |
 
 # Methods
 
-For each (concept, unit) group, values are bucketed by calendar month.
-Months with fewer than 30 observations are marked `insufficient_data` and
-excluded from drift computation (but retained in the output with NA metrics).
+## Input and grouping
 
-## Origin baseline
+Rows with a missing or non-finite `value_as_number` are dropped. Each row
+is assigned the calendar month (`YYYY-MM`) of its date column (e.g.
+`measurement_date`), which is required in the CDM, so rows without a
+datetime are kept and no time of day is assumed. Which rows reach this step
+is decided by the check's `cohortFilterType`.
 
-The origin baseline is the pooled distribution of values from the first
-12 months meeting the sample-size floor. Ten quantile-based bin edges are
-computed from origin values, extended with `-Inf` and `+Inf` sentinels so
-future months whose values fall outside the origin range are still counted.
+Two kinds of group are analyzed with the same pipeline:
 
-## Rolling regime baseline
+- **Per (concept, unit)**: one group per `measurement_concept_id` and
+  `unit_concept_id`.
+- **Pooled (bucket, unit)**: all concepts of the check that share a unit are
+  pooled, with `measurement_concept_id = "<conceptName>_<cdmTable>_overall"`
+  (for example `IC3_heart_rate_measurement_overall`). This matches the
+  roll-up rows of the `numericStats` CSVs. The pooled view shows shifts that
+  only appear after combining synonymous concepts, for example when records
+  migrate from one concept id to another while the measurement itself is
+  unchanged.
 
-Bayesian changepoint detection (`bcp::bcp`) runs on the bivariate series of
-monthly mean and standard deviation. It returns a posterior probability at
-each month that a regime change occurred, and months are segmented into
-regimes at posterior > 0.5. For each regime, a pooled histogram over the
-regime's months serves as the "current normal" baseline.
+Within a group, each month gets its count `n_obs`, mean, median and SD.
+Months with `n_obs < minMonthObs` (30) are marked `insufficient_data`. They
+stay in the monthly output with NA metrics but are excluded from every step
+below. A group with fewer than two months or no eligible month is skipped
+and does not appear in the outputs.
 
-After bcp's initial segmentation, any segment shorter than
-`minRegimeMonths` (default 3) is merged into an adjacent regime — into
-the previous one, or forward into regime 2 if the first regime is too
-short. This suppresses transient one-month "regimes" that are really
-just anomalies. The merged-out months keep their high `psi_current`
-against the enlarged regime baseline, so they surface via `is_anomaly`
-instead of being lost.
+All steps below operate on the sequence of **eligible months**. Calendar
+gaps (months with no data or with insufficient data) are collapsed, so
+"neighbouring months", "regime length" and "lag 12" count eligible months,
+not calendar months.
 
-Because `bcp`'s convention is that `posterior.prob[i]` is the probability of
-a change *between* month *i* and *i+1*, the `is_regime_start` flag is derived
-from a one-position lag on the posterior series. The raw `bcp_posterior`
-column preserves bcp's original semantics.
+## Single-month outliers: Hampel filter
+
+When at least 3 months are eligible, a Hampel filter runs on the monthly
+means. For each month it takes the eligible months within
+`hampelWindowMonths` (6) on either side, excluding the month itself, and
+computes their median and MAD scaled by 1.4826. The month is flagged
+`is_extreme_month` when its mean is more than `hampelThreshold` (3.5) scaled
+MADs from that median. A month is not tested if it has fewer than 3
+neighbours or their MAD is 0. The Hampel filter uses means because they are
+sensitive to extreme values. The segmentation below uses medians, so a
+single outlying month is flagged here without opening a new regime.
+
+## Regimes: change-point segmentation
+
+When at least 6 months are eligible and their medians are not all equal,
+`changepoint.np::cpt.np` segments the series of monthly medians with PELT
+and the non-parametric empirical-distribution cost (`method = "PELT"`,
+`penalty = "MBIC"`, `minseglen = minRegimeMonths`). Each segment is a
+regime. The first eligible month always starts regime 1, and
+`is_regime_start` marks the first month of each regime. With fewer than 6
+eligible months, a constant median series, or an error from
+`changepoint.np`, the whole series is treated as one regime.
+
+Because `minseglen` is enforced during segmentation, every regime has at
+least `minRegimeMonths` eligible months (except when the whole series is
+shorter). There is no post-hoc merging of short regimes.
+
+## Origin and current-regime baselines
+
+- **Origin baseline**: the pooled raw values of all months in regime 1. The
+  reference therefore never straddles a detected change. If it holds fewer
+  than `minMonthObs` values the group is skipped. If it holds more than
+  `maxOriginPoolSize` values, a seeded random subsample of that size is used.
+- **Current-regime baseline**: for each month, the pooled raw values of the
+  regime the month belongs to, capped the same way. This pool includes the
+  month itself, so `*_current` metrics measure how a month differs from the
+  regime it is part of.
+
+Bin edges for PSI, JSD and the histogram output come from the origin
+baseline: the interior quantiles at `1/nBins, 2/nBins, ...`, de-duplicated,
+plus `-Inf` and `+Inf`. Ties at the quantiles (common for integer-valued or
+discrete measurements) give fewer than `nBins` bins; the realized count is
+`n_bins` in the summary. Bins are right-closed.
 
 ## Distributional metrics
 
-Three complementary metrics are computed for every eligible month, once
-against the origin baseline and once against the current regime baseline:
+Each eligible month is compared with both baselines:
 
-- **PSI (Population Stability Index)** — sum over bins of
-  `(actual - expected) * ln(actual / expected)`. Natural-log convention.
-  Bounded below by 0; identical distributions give 0. Small ε = 1e-6
-  substituted for zero bins. Industry rules of thumb: PSI < 0.1 stable,
-  0.1–0.25 moderate drift, > 0.25 significant drift.
-- **Wasserstein-1 distance** — via `transport::wasserstein1d`, computed on
-  raw values (not on binned histograms). Value is in the original units of
-  the measurement, so a Wasserstein of 3.2 mg/dL is immediately
-  interpretable.
-- **Jensen-Shannon divergence** — via `philentropy::JSD` in log2 units, so
-  the value is bounded in [0, 1]. This is the metric underlying
-  Sáez et al.'s `EHRtemporalVariability` package, so JSD scores are
-  directly comparable to the temporal maps that package produces.
+- **PSI (Population Stability Index)**:
+  `sum((a - e) * ln(a / e))` over bins, where `a` and `e` are the month and
+  baseline bin proportions, each floored at 1e-6. PSI is 0 for identical
+  histograms and unbounded above.
+- **Wasserstein-1 distance**: computed exactly on the raw values (not on the
+  bins), with results identical to `transport::wasserstein1d(p = 1)`. It is
+  in the measurement's units: a value of 3.2 for glucose in mg/dL means the
+  month's distribution is, on average, 3.2 mg/dL away from the baseline.
+- **Jensen-Shannon divergence**: `philentropy::JSD` on the bin
+  proportions, in log2 units, bounded in [0, 1]. This is the metric used by
+  `EHRtemporalVariability` (Sáez et al. 2020).
 
-## Anomaly detection
+## Anomaly rule
 
-A month is flagged as `is_anomaly = TRUE` when its `psi_current`
-(vs. its own regime's baseline) exceeds the PSI threshold *and* the month
-is not itself a regime start. Regime starts are excluded because they
-are already captured in the regime change list.
+The Wasserstein threshold is `wassersteinAnomalyMultiplier` (3) times the
+largest `wasserstein_origin` among the origin (regime 1) months. If that
+maximum is not positive, the threshold is the median plus 3 scaled MADs of
+all `wasserstein_origin` values, or no threshold when fewer than 3 values
+exist. A month is flagged `is_anomaly` when
 
-A transient one-month spike (e.g., an ETL error affecting a single month
-that reverts the following month) typically appears as a very short
-regime — often just 1 month long — rather than as an anomaly within a
-larger regime. The `regime_length_months` column makes it trivial to
-distinguish transient regimes from persistent baseline shifts.
+- `psi_current > driftPsiThreshold` (0.25), **or**
+  `wasserstein_origin` exceeds the Wasserstein threshold, **and**
+- it is not a regime start and not an extreme month.
 
-## Trend and seasonality tests
+PSI on 10 bins cannot distinguish moderate from extreme excursions beyond
+the top bin edge; the Wasserstein arm adds that tail sensitivity. Because of
+the exclusions, each month carries at most one of `is_regime_start`,
+`is_extreme_month` and `is_anomaly`.
 
-Two auxiliary tests run per concept to feed pattern classification:
+## Trend, seasonality and bimodality
 
-- **Mann-Kendall trend test** (`Kendall::MannKendall`) — non-parametric
-  test for monotonic trend, run on both the monthly mean series (does
-  central tendency drift smoothly?) and the monthly `psi_origin` series
-  (is drift accumulating over time?). Returns Kendall's tau in [−1, 1]
-  and a two-sided p-value. |tau| > 0.7 with p < 0.05 is treated as a
-  strong monotonic signal.
-- **Lag-12 autocorrelation** (`stats::acf`) — detects annual seasonality
-  in the monthly mean series. Significant when the ACF at lag 12 exceeds
-  2/√n (approximate 95% white-noise threshold).
+- **Mann-Kendall trend test** (`Kendall::MannKendall`) on the eligible
+  monthly means (`trend_*_mean`) and on the monthly `psi_origin` series
+  (`trend_*_psi`). It needs at least 4 values; a constant series gives
+  `tau = 0`, `p = 1`.
+- **Seasonality**: with at least 26 eligible months, `stats::acf` up to lag
+  13 on the monthly means. `seasonality_significant` is TRUE when the lag-12
+  autocorrelation is positive, above the white-noise bound `2/sqrt(n)`, and
+  higher than at lags 11 and 13. The local-peak condition rejects trends,
+  which have high autocorrelation at every lag.
+- **Bimodality**: Hartigan's dip test (`diptest::dip.test`) on the origin
+  pool and on the pooled values of the last regime, each with at least 20
+  values.
 
-## Bimodality test
+## First-versus-last regime deltas
 
-`diptest::dip.test` runs on the origin baseline and on the current
-regime's pooled values. A significance flip (unimodal → bimodal or vice
-versa) is what triggers the `bimodal_change` pattern — a change in the
-*shape* of the distribution, not just its location.
+For each regime, the mean, SD, 5th and 95th percentile of its pooled values
+are computed. `delta_*_pct` is the percent change from the first to the last
+regime, relative to the absolute first-regime value (NA when that is
+essentially 0, or when there is only one regime).
 
 ## Priority score
 
-`priority_score = max(psi_origin, psi_current) × log10(1 + total_n_obs)`
-
-A single sortable number combining drift magnitude with data volume. A
-concept drifting badly but with only 100 total observations is less
-urgent than one drifting moderately with 100,000 observations. Sorting
-the drift summary by this score puts the most-impactful concepts at the
-top.
+`priority_score = max(max_psi_origin, max_psi_current) × log10(1 + total_n_obs)`,
+where `total_n_obs` counts all non-missing values of the group, including
+those in insufficient months. It combines drift magnitude and data volume
+into one sortable number.
 
 # Pattern classification
 
-Every concept-unit series is assigned a `pattern_type` label based on
-which of ten rules match. When multiple rules match (the common case),
-all matching labels are also stored in `pattern_tags`, and the primary
-`pattern_type` is picked by precedence — favoring labels that specify
-the *kind* of shift (which determines chart choice) over labels that
-specify the *timing* alone.
+Each group receives a primary `pattern_type`, and `pattern_tags` lists every
+rule that matched, separated by `;`. Let `psi_max` be the larger of
+`max_psi_origin` and `max_psi_current` (0 if both are NA). Several rules
+apply only to a *two-regime step*: exactly 2 regimes, the shorter at least 3
+eligible months long.
 
-## The ten pattern types
-
-| `pattern_type` | Detection rule (features from the summary) |
+| `pattern_type` | Rule |
 | --- | --- |
-| `stable` | `max_psi < 0.1` AND `n_regimes ≤ 1`. Short-circuits everything else |
-| `bimodal_change` | `dip_pvalue_origin` and `dip_pvalue_current` disagree at α = 0.05 (unimodal ↔ bimodal) |
-| `seasonal` | `seasonality_significant = TRUE` (|ACF@12| > 2/√n) |
-| `transient_anomalies` | `n_regimes ≥ 2` AND `min_regime_length_months ≤ 2` AND `max_regime_length_months ≥ 6` |
-| `scale_shift` | `n_regimes == 2` AND `\|delta_sd_pct\| > 20` AND `\|delta_mean_pct\| < 10` |
-| `tail_shift` | `n_regimes == 2` AND (`\|delta_p5_pct\| > 15` OR `\|delta_p95_pct\| > 15`) AND `\|delta_mean_pct\| < 5` AND `\|delta_sd_pct\| < 15` |
-| `location_shift` | `n_regimes == 2` AND `\|delta_mean_pct\| > 10` AND `\|delta_sd_pct\| < 20` |
-| `monotonic_trend` | `trend_pvalue_mean < 0.05` AND `\|trend_tau_mean\| > 0.7` |
-| `step_change` | `n_regimes == 2` AND both regime lengths ≥ 3 — fallback when no distributional pattern fires |
-| `gradual_drift` | Fallback — drift exists but doesn't match any cleaner rule |
+| `stable` | `psi_max < 0.1` AND at most 1 regime. When it matches, no other rule is evaluated. |
+| `bimodal_change` | The dip-test p-values of the origin and the last regime fall on opposite sides of 0.05. |
+| `seasonal` | `seasonality_significant` is TRUE. |
+| `transient_anomalies` | At least 1 anomalous month AND `max_psi_current > 2 × driftPsiThreshold` AND the longest regime is at least 6 months. |
+| `scale_shift` | Two-regime step AND `|delta_sd_pct| > 20` AND `|delta_mean_pct| < 10`. |
+| `tail_shift` | Two-regime step AND (`|delta_p5_pct| > 15` OR `|delta_p95_pct| > 15`) AND `|delta_mean_pct| < 5` AND `|delta_sd_pct| < 15`. |
+| `location_shift` | Two-regime step AND `|delta_mean_pct| > 10` AND `|delta_sd_pct| < 20`. |
+| `monotonic_trend` | `trend_pvalue_mean < 0.05` AND `|trend_tau_mean| > 0.7`. The strict tau excludes steps (a two-regime step gives a tau near 0.5). |
+| `step_change` | Two-regime step. |
+| `gradual_drift` | No other rule matched. |
 
-## Precedence for the primary label
+Missing deltas are treated as 0 in these rules.
 
-1. `stable` (short-circuits — nothing else evaluated)
-2. `bimodal_change`
-3. `seasonal`
-4. `transient_anomalies`
-5. `scale_shift`
-6. `tail_shift`
-7. `location_shift`
-8. `monotonic_trend`
-9. `step_change`
-10. `gradual_drift`
-
-Distributional patterns (scale/tail/location/bimodal) win over temporal
-patterns (trend/step) because they specify the *shape* of change and
-therefore drive graph selection. If a concept has both a distributional
-and a temporal pattern (very common — a step change usually shifts the
-mean), the distributional label is primary and the temporal label goes
-into `pattern_tags`.
+When several rules match, the primary label is the first match in this
+order: `stable`, `bimodal_change`, `seasonal`, `transient_anomalies`,
+`scale_shift`, `tail_shift`, `location_shift`, `monotonic_trend`,
+`step_change`, `gradual_drift`. A shape label (scale, tail, location) takes
+precedence over the generic `step_change` and over `monotonic_trend`
+because it says what kind of shift happened, which determines the most
+useful chart. Note that series with 3 or more regimes can only receive
+`bimodal_change`, `seasonal`, `transient_anomalies`, `monotonic_trend` or
+`gradual_drift`.
 
 ## Recommended plots per pattern
 
-The `pattern_type` maps directly to a suggested chart. A dashboard
-implementation can use this to auto-select the drill-down view.
-
-| `pattern_type` | Recommended primary plot | Recommended secondary plot | What to look for |
+| `pattern_type` | Primary plot | Secondary plot | What to look for |
 | --- | --- | --- | --- |
-| `stable` | Sparkline of monthly mean | Sparkline of `n_obs` | No action expected — sanity check that data volume hasn't collapsed |
-| `bimodal_change` | Ridgeline density plot, one row per year | Overlaid density: origin vs. current regime | The emergence (or disappearance) of a second mode. Often means two subpopulations mixed together, or a subcohort added/removed |
-| `seasonal` | STL decomposition (`stats::stl`) of monthly mean | Monthly boxplot faceted by calendar month | Amplitude of the annual cycle; whether it's constant or growing/shrinking |
-| `transient_anomalies` | Time series of monthly mean with anomaly months marked | Density plot of anomaly month(s) vs. surrounding regime | Investigate each transient month as a candidate ETL/ingest event; check surrounding calendar events |
-| `scale_shift` | Violin or boxplot, one violin per regime | Time series of monthly SD | Cause is usually instrument recalibration, protocol change, or population change (e.g., adding pediatrics widens ranges) |
-| `tail_shift` | Q-Q plot vs. origin baseline; or density plot with tails highlighted | Time series of p5 and p95 | Center stable, tails moving — often signals new extremes appearing (rare disease onset in cohort, sensor precision improvement) |
-| `location_shift` | Violin per regime | Time series of monthly mean with regime bands shaded | Cause is typically unit change, coding change, or population case-mix shift |
-| `monotonic_trend` | Line plot of monthly mean with linear/loess regression | Time series of `psi_origin` cumulative | Slow trends often reflect gradual population change (aging cohort) or cumulative measurement bias |
-| `step_change` | Time series of monthly mean with regime bands shaded | Boxplot per regime | Rare as a primary — usually indicates a distributional signal that just didn't cross the thresholds |
-| `gradual_drift` | Time series of monthly mean, SD, and `psi_origin` on a shared time axis | Density heatmap (from `_drift_histogram.csv`) | No clean pattern — inspect the raw metrics and look for slower/complex behavior |
+| `stable` | Sparkline of monthly mean | Sparkline of `n_obs` | Confirm that data volume has not collapsed |
+| `bimodal_change` | Ridgeline density, one row per year | Overlaid densities: origin vs. last regime | A second mode appearing or disappearing, often two subpopulations or a coding change for part of the data |
+| `seasonal` | STL decomposition (`stats::stl`) of the monthly mean | Boxplot by calendar month | Amplitude of the annual cycle and whether it changes |
+| `transient_anomalies` | Monthly mean with anomaly months marked | Density of the anomaly month vs. its regime | Candidate ETL or ingestion events; line up with load logs |
+| `scale_shift` | Violin per regime | Monthly SD | Recalibration, protocol change, or a population change that widens the range |
+| `tail_shift` | Q-Q plot against the origin baseline | Monthly p5 and p95 | New extremes with a stable center |
+| `location_shift` | Violin per regime | Monthly mean with regime bands | Unit change, coding change, or case-mix shift |
+| `monotonic_trend` | Monthly mean with a loess fit | `psi_origin` over time | Gradual population change or cumulative measurement bias |
+| `step_change` | Monthly mean with regime bands | Boxplot per regime | A break that matched none of the shape rules |
+| `gradual_drift` | Monthly mean, SD and `psi_origin` on one time axis | Heatmap from `_drift_histogram.csv` | Complex or slow change |
 
-## Cross-cutting suggestions
+# Memory-adaptive subsampling
 
-Regardless of the primary pattern, the following plots are always useful
-during drill-down:
+Drift builds, for every group, a list of raw values per month so that it can
+compute Wasserstein distances, dip tests and pooled regime baselines. The
+raw query result itself is already in R memory when drift runs, so this
+setting limits drift's *additional* working set, not the total memory of
+the check.
 
-- **Time series of `psi_origin` and `psi_current`**, both on the same axis
-  — shows whether drift is against the historical baseline, the current
-  regime, or both.
-- **Regime timeline bar** — a stacked horizontal bar with one segment per
-  regime, sized by duration, colored by regime index. Instantly readable.
-- **The three-CSV drill-down** — pair `_drift_monthly.csv` (a table of
-  scores) with `_drift_histogram.csv` (heatmap-ready). Feeding the latter
-  to `EHRtemporalVariability::estimateDataTemporalMap()` produces the
-  IGT projection that is a de facto standard for OMOP data-drift visuals.
+With the default `driftMemoryBudgetMB = Inf`, nothing is subsampled and the
+results do not depend on the machine. Otherwise the budget is resolved once
+at the start of `executeDqChecks()`:
+
+- a number is taken as MB and divided by `numThreads`;
+- `"auto"` takes 25% of the free system memory detected at start-up
+  (`/proc/meminfo` on Linux, `vm_stat` on macOS, `wmic` on Windows), divided
+  by `numThreads`. Results then depend on the memory free at run time.
+
+For each group, the byte budget is converted to a value budget,
+`allowed = budget_bytes / (8 * safetyFactor)`. Months whose count fits under
+the current fair share (`remaining budget / remaining months`) are kept
+whole and their unused share is redistributed, repeating until every
+remaining month exceeds the share. Those large months are subsampled to the
+shared cap, which is never below `minMonthObs`. Subsamples are drawn with a
+seed derived from (concept, unit, month), so a given budget always produces
+the same result, and the caller's random-number state is left unchanged.
+
+**Worked example.** Budget 10 MB, safety factor 5, 24 months where 6 have 40
+values and 18 have 2,000,000 values each:
+
+- `allowed = 10 × 1024² / (8 × 5) = 262,144` values
+- first fair share `262,144 / 24 ≈ 10,922`: the 6 small months are kept
+  (240 values)
+- remaining `262,144 − 240 = 261,904` values for 18 months: cap
+  `⌊261,904 / 18⌋ = 14,550`
+
+Every monthly row records `n_obs` (original) and `n_obs_used`, and the
+summary records `subsampled_any`, `pct_obs_used`, `total_obs_original`,
+`total_obs_used`, `total_obs_excluded`, `memory_budget_mb`,
+`n_months_subsampled` and `subsample_cap_big_months`.
+
+The origin and current-regime pool caps (`maxOriginPoolSize`) are separate
+from this budget. They are also seeded, from (concept, unit, cap) and
+additionally the regime id, so they are reproducible.
+
+Subsampling does not change the change-point, Hampel, Mann-Kendall or ACF
+inputs much, because those run on monthly summaries, but it does change the
+monthly medians, means, histograms and Wasserstein distances of the
+subsampled months. Report `pct_obs_used` when it is below 100.
 
 # Output files
 
-Three CSVs are written alongside the existing `_stats.csv` and
-`_value_as_concept_stats.csv` for every numeric concept check.
+Three CSVs are written per `numericStats` check, next to its other outputs,
+named `<conceptName>_<cdmTable>_numericStats_drift_<type>.csv`. Each
+contains the per-(concept, unit) rows and the pooled `_overall` rows.
+Empty files with headers are written when nothing could be computed.
 
-## `<baseFilePath>_drift_monthly.csv`
+## `_drift_monthly.csv`
 
-One row per (concept, unit, year_month). Primary artifact for
-per-month drill-down.
+One row per (concept, unit, month) present in the data.
 
 | Column | Description |
 | --- | --- |
-| `measurement_concept_id` | Concept identifier |
-| `unit_concept_id` | Unit concept (or `NA` for unit-less values) |
+| `measurement_concept_id` | Concept id, or `<conceptName>_<cdmTable>_overall` for pooled rows |
+| `unit_concept_id` | Unit concept id (`NA` when the unit is NULL) |
 | `year_month` | Calendar month, `YYYY-MM` |
-| `n_obs` | Non-NA value count for the month (original, pre-subsample) |
-| `n_obs_used` | Value count actually fed into the drift computation. Equals `n_obs` unless the month was subsampled to fit the memory budget |
-| `psi_origin` | PSI vs. origin baseline |
-| `wasserstein_origin` | Wasserstein-1 vs. origin baseline, in value units |
-| `jsd_origin` | Jensen-Shannon divergence (log2, in [0, 1]) vs. origin |
-| `psi_current` | PSI vs. current regime baseline |
-| `wasserstein_current` | Wasserstein-1 vs. current regime baseline |
-| `jsd_current` | JSD vs. current regime baseline |
-| `bcp_posterior` | Bayesian posterior that a change occurred *between* this month and the next (last month is always NA) |
-| `regime_id` | Sequential regime identifier |
-| `regime_length_months` | Total eligible months in this month's regime |
-| `is_regime_start` | TRUE if this month is the first eligible month of a new regime |
-| `is_anomaly` | TRUE if `psi_current > threshold` and not a regime start |
-| `insufficient_data` | TRUE if `n_obs < minMonthObs` (drift metrics NA) |
+| `n_obs` | Non-missing values in the month (before any subsampling) |
+| `n_obs_used` | Values used after memory-adaptive subsampling (equals `n_obs` when none) |
+| `psi_origin`, `wasserstein_origin`, `jsd_origin` | Metrics against the origin (regime 1) baseline |
+| `psi_current`, `wasserstein_current`, `jsd_current` | Metrics against the month's own regime baseline |
+| `regime_id` | Regime number (NA for insufficient months) |
+| `regime_length_months` | Number of eligible months in that regime |
+| `is_regime_start` | First eligible month of a regime |
+| `is_extreme_month` | Flagged by the Hampel filter |
+| `is_anomaly` | Flagged by the anomaly rule |
+| `insufficient_data` | `n_obs < minMonthObs`; metrics are NA |
 
-## `<baseFilePath>_drift_summary.csv`
+## `_drift_summary.csv`
 
-One row per (concept, unit). Dashboard sorting / triage artifact.
+One row per (concept, unit) group that could be processed.
 
 | Column | Description |
 | --- | --- |
-| `origin_baseline_start` / `origin_baseline_end` | Bounds of the fixed origin baseline window |
-| `origin_n_months`, `origin_n_obs` | Origin baseline sample size |
-| `n_bins` | Actual bin count (may be < 10 if origin values had ties) |
-| `n_regimes` | Number of regimes detected across the whole series |
-| `regime_change_months` | Semicolon-separated list of regime start months |
-| `regime_lengths_months` | Semicolon-separated list of regime durations aligned with `regime_change_months` |
-| `min_regime_length_months`, `max_regime_length_months` | Shortest and longest regime — used by the pattern classifier to distinguish transient blips from persistent shifts |
-| `current_regime_start`, `current_regime_length_months` | The regime the latest month belongs to |
-| `n_anomalous_months`, `anomalous_months` | Months flagged as within-regime anomalies |
-| `max_psi_origin`, `max_psi_current`, `max_wasserstein_origin`, `max_wasserstein_current` | Peak drift scores across the series |
-| `delta_mean_pct`, `delta_sd_pct`, `delta_p5_pct`, `delta_p95_pct` | Percent change in the value distribution's mean / SD / 5th / 95th percentile between the first and last regime. Drives location vs. scale vs. tail-shift classification |
-| `trend_tau_mean`, `trend_pvalue_mean` | Mann-Kendall test on the monthly mean series — detects monotonic drift in central tendency. `tau` in [−1, 1] |
-| `trend_tau_psi`, `trend_pvalue_psi` | Mann-Kendall test on the monthly `psi_origin` series — detects drift *accumulation* over time |
-| `seasonality_acf_lag12`, `seasonality_significant` | Autocorrelation at lag 12 of the monthly mean series; TRUE if it exceeds the 95% white-noise threshold |
-| `dip_stat_origin`, `dip_pvalue_origin`, `dip_stat_current`, `dip_pvalue_current` | Hartigan's dip test for unimodality on the origin and current-regime pooled distributions. p < 0.05 rejects unimodality |
-| `priority_score` | `max(psi_origin, psi_current) * log10(1 + total_n_obs)` — sortable score combining drift magnitude and data volume. High priority = drifting concept with high traffic |
-| `pattern_type` | Rule-based primary drift pattern label — see the Pattern Classification section |
-| `pattern_tags` | Semicolon-separated list of all rules that matched. Useful when a concept has multiple simultaneous patterns |
-| `total_obs_original`, `total_obs_used`, `total_obs_excluded` | Observation counts. `total_obs_used` equals `total_obs_original` unless memory-adaptive subsampling reduced the workload |
-| `pct_obs_used` | Percent of observations that fed the drift computation. `100` when no subsampling happened |
-| `subsampled_any` | TRUE if any month was subsampled |
-| `memory_budget_mb` | Per-worker memory budget (MB) used for this concept's drift run. `NA` when subsampling was disabled |
-| `n_months_subsampled` | Count of months that were actually trimmed. Months whose original count already fit are not counted here |
-| `subsample_cap_big_months` | The observation cap that trimmed months were capped to. Small months (those already below the adaptively-computed fair share) are never trimmed, so they don't factor into this figure. `NA` when no month required capping |
+| `origin_baseline_start`, `origin_baseline_end` | First and last month of regime 1 |
+| `origin_n_months` | Eligible months in regime 1 |
+| `origin_n_obs`, `origin_n_obs_available`, `origin_pool_capped` | Values in the origin pool after capping, before capping, and whether the cap applied |
+| `n_bins` | Realized number of bins |
+| `n_regimes` | Number of regimes |
+| `regime_change_months`, `regime_lengths_months` | `;`-separated regime start months and their lengths (eligible months), aligned |
+| `current_regime_start`, `current_regime_length_months` | Start and length of the last regime |
+| `min_regime_length_months`, `max_regime_length_months` | Shortest and longest regime |
+| `n_anomalous_months`, `anomalous_months` | Count and `;`-separated list of anomaly months |
+| `n_extreme_months`, `extreme_months` | Count and `;`-separated list of Hampel-flagged months |
+| `wasserstein_anomaly_threshold` | Wasserstein threshold used by the anomaly rule (NA when disabled) |
+| `max_psi_origin`, `max_psi_current`, `max_wasserstein_origin`, `max_wasserstein_current` | Largest monthly values |
+| `delta_mean_pct`, `delta_sd_pct`, `delta_p5_pct`, `delta_p95_pct` | First-to-last regime percent changes |
+| `trend_tau_mean`, `trend_pvalue_mean` | Mann-Kendall on the monthly means |
+| `trend_tau_psi`, `trend_pvalue_psi` | Mann-Kendall on the monthly `psi_origin` |
+| `seasonality_acf_lag12`, `seasonality_significant` | Lag-12 autocorrelation and the seasonality decision |
+| `dip_stat_origin`, `dip_pvalue_origin`, `dip_stat_current`, `dip_pvalue_current` | Dip test on the origin pool and on the last regime |
+| `priority_score` | See *Priority score* |
+| `pattern_type`, `pattern_tags` | Primary label and all matching labels |
+| `total_obs_original`, `total_obs_used`, `total_obs_excluded`, `pct_obs_used` | Effect of memory-adaptive subsampling |
+| `subsampled_any`, `n_months_subsampled`, `subsample_cap_big_months` | Whether, how many months, and to what cap months were subsampled |
+| `memory_budget_mb` | Per-worker budget in MB (NA when subsampling is disabled) |
 
-## `<baseFilePath>_drift_histogram.csv`
+## `_drift_histogram.csv`
 
-One row per (concept, unit, year_month, bin). Reshape-ready for external
-visualization tools (e.g., `EHRtemporalVariability::estimateDataTemporalMap()`).
+One row per (concept, unit, eligible month, bin), using the origin bin
+edges. It can be reshaped for external tools such as
+`EHRtemporalVariability`.
 
 | Column | Description |
 | --- | --- |
-| `bin_index` | Sequential bin id (1..n_bins) |
-| `bin_lower`, `bin_upper` | Bin edges. First bin's lower is `-Inf`; last bin's upper is `+Inf` |
-| `count` | Observation count in this bin for this month |
-| `proportion` | Bin proportion (sums to 1 within month) |
+| `measurement_concept_id`, `unit_concept_id`, `year_month` | Group and month |
+| `bin_index` | Bin number, 1 to `n_bins` |
+| `bin_lower`, `bin_upper` | Bin edges; the outer edges are `-Inf` and `Inf` |
+| `count`, `proportion` | Values in the bin and their share of the month |
 
 # Interpreting results
 
-## Reading each metric
-
 | Metric | Range | Reading |
 | --- | --- | --- |
-| **`psi_origin` / `psi_current`** | 0 to ~ (unbounded) | < 0.1 stable · 0.1–0.25 moderate drift · > 0.25 significant drift · > 1.0 severe (distributions barely overlap in binning). Origin comparison answers "how different from history?"; current answers "how different from recent normal?" |
-| **`wasserstein_origin` / `wasserstein_current`** | 0 to ~ (in value units) | Interpreted directly in the measurement's units. E.g., Wasserstein of 3.2 for glucose in mg/dL means the current distribution's "mass" is shifted 3.2 mg/dL on average from the baseline. Compare against the clinical resolution of the measurement |
-| **`jsd_origin` / `jsd_current`** | [0, 1] (log2) | 0 identical · < 0.05 minor · 0.05–0.15 moderate · > 0.15 major shape divergence. Bounded and symmetric — good for cross-concept comparison since scale doesn't depend on the measurement's units |
-| **`bcp_posterior`** | [0, 1] | Probability that a regime change occurred *between* this month and the next. Above `bcpThreshold` (default 0.5) starts a new regime one month later. Values near 0.5 are uncertain — inspect visually |
-| **`regime_length_months`** | 1 to N | 1–2: transient blip · 3–5: brief instability · 6+: persistent regime |
-| **`trend_tau_mean`** | [−1, 1] | > 0 increasing · < 0 decreasing · magnitude reflects strength. Values around ±0.5 indicate a step-like change; values > ±0.7 with low p-value indicate a smooth trend |
-| **`trend_tau_psi`** | [−1, 1] | Positive tau means drift is *accumulating* — each month is further from the origin baseline than the last. Watch this metric even when the mean is stable, as it can reveal slow shape change |
-| **`seasonality_acf_lag12`** | [−1, 1] | > 0.3 typically indicates a real yearly cycle. Negative values mean anti-seasonality (this month tends to be opposite the same month a year ago — rare, usually a data problem) |
-| **`dip_pvalue_origin` / `dip_pvalue_current`** | (0, 1] | < 0.05 rejects unimodality (distribution has ≥ 2 modes). Pattern classifier fires on a flip in significance between origin and current |
-| **`delta_mean_pct`** | percent | First regime → last regime percent change in mean. > 10% typically actionable |
-| **`delta_sd_pct`** | percent | Percent change in SD. > 20% typically actionable (usually reflects instrument or population change) |
-| **`delta_p5_pct` / `delta_p95_pct`** | percent | Tail movement; > 15% with stable center signals new extremes appearing |
-| **`priority_score`** | 0 to ~ | Higher = more urgent. Combines magnitude and volume. Sort dashboard descending by this |
+| `psi_origin` / `psi_current` | 0 to unbounded | Rules of thumb for large samples: < 0.1 stable, 0.1–0.25 moderate, > 0.25 major shift. See *Sample size and PSI* before applying them to small months. |
+| `wasserstein_origin` / `wasserstein_current` | 0 to unbounded, in value units | Compare with the clinical resolution of the measurement. |
+| `jsd_origin` / `jsd_current` | [0, 1] | Unit-free, so comparable across concepts. |
+| `regime_length_months` | ≥ `minRegimeMonths` | Long regimes indicate persistent baselines. |
+| `trend_tau_mean` | [−1, 1] | Around ±0.5 is typical of a step; beyond ±0.7 with p < 0.05 indicates a smooth trend. |
+| `trend_tau_psi` | [−1, 1] | Positive values mean months move progressively further from the origin. |
+| `delta_*_pct` | percent | Size of the first-to-last regime change. |
+| `priority_score` | 0 to unbounded | Sort descending to triage. |
 
-## Regime durations tell you the story shape
+`regime_lengths_months` describes the shape of the history, for example
+`36` (no change), `18;24` (one persistent shift), or `10;4;22` (a short
+intermediate period before a new baseline). Single bad months do not form
+regimes; look for them in `extreme_months` and `anomalous_months`.
 
-The pattern of `regime_lengths_months` values indicates what happened:
+Origin and current comparisons answer different questions:
 
-- `[36]` — completely stable series, no drift
-- `[18, 24]` — one persistent baseline shift after 18 months
-- `[15, 1, 20]` — 1-month transient anomaly, followed by return to normal, then persistent shift
-- `[10, 2, 4, 20]` — brief instability period, then stable new baseline
+- **`psi_origin` high, `psi_current` low**: the data moved away from its
+  first regime and is stable within its current regime (a new normal).
+- **`psi_origin` low, `psi_current` high**: a month differs from its own
+  regime but not from the origin.
+- **Both high**: the month differs from both.
 
-For actionable triage, filter regimes to those `regime_length_months >= 3`
-to focus on persistent shifts, and inspect short (1–2 month) regimes
-separately as candidate ETL / ingest anomalies.
+## Sample size and PSI
 
-## Origin vs. current comparisons answer different questions
+PSI grows with sampling noise when a month has few values, because bins
+that happen to be empty contribute heavily through the 1e-6 floor. In a
+simulation with 10 bins, months drawn from the baseline distribution itself
+gave:
 
-- **`psi_origin` high, `psi_current` low** — the data has drifted from
-  its historical baseline, but has been stable *recently*. The current
-  regime is the "new normal."
-- **`psi_origin` low, `psi_current` high** — recent months look different
-  from the rest of their regime. Something is starting to happen; may
-  precede a regime break in subsequent months.
-- **Both high** — active, ongoing drift.
+| Values in month | Mean PSI | Months with PSI > 0.25 | Months with PSI > 0.1 |
+| --- | --- | --- | --- |
+| 30 | 0.77 | 69% | 98% |
+| 50 | 0.25 | 28% | 86% |
+| 100 | 0.10 | 1% | 40% |
+| 300 | 0.03 | 0% | 0% |
+| 1000 | 0.01 | 0% | 0% |
 
-## Threshold calibration
+With the default `minMonthObs = 30`, the PSI arm of the anomaly rule and the
+`stable` cutoff (`psi_max < 0.1`) are therefore driven by noise for concepts
+with fewer than roughly 100–300 values per month. Interpret `is_anomaly`,
+`max_psi_*`, `priority_score` and `pattern_type` for such concepts with
+caution, or run `.computeDrift()` with a larger `minMonthObs`.
 
-Defaults (`driftPsiThreshold = 0.25`, `bcpThreshold = 0.5`) are calibrated
-for concepts with several hundred observations per month and 10 bins.
-Within a stable regime with this sample size, mean `psi_current` typically
-sits around 0.05. Anything above 0.25 is a strong signal of month-vs-regime
-divergence.
+## Workup workflow
 
-For lower-volume concepts (e.g., 30–100 obs/month), sampling noise inflates
-PSI, and the 0.25 threshold may generate false positives. Consider raising
-`driftPsiThreshold` or `minMonthObs`.
-
-# Workup workflow
-
-A pragmatic drill-down sequence for a flagged concept:
-
-1. **Sort the drift summary by `priority_score` descending.** Investigate
-   the top concepts first — they combine high drift with high volume.
-2. **Read `pattern_type` and `pattern_tags`** to understand the *kind* of
-   drift. Use the Recommended Plots table to pick the appropriate chart.
-3. **Check the temporal shape** via `regime_change_months` +
-   `regime_lengths_months` — is this a single break, a series of blips,
-   or ongoing gradual drift?
-4. **Confirm severity** by looking at the raw metrics:
-   - `max_psi_origin` for magnitude vs. baseline
-   - `max_psi_current` for magnitude vs. recent regime
-   - `wasserstein_*` for magnitude in the measurement's units
-5. **Compare origin vs. current**: if `psi_origin` is high but
-   `psi_current` is low, the shift already happened and stabilized —
-   consider updating the baseline. If both are high, drift is ongoing.
-6. **Drill down to the monthly view** via `_drift_monthly.csv` and pair
-   with `_drift_histogram.csv` for a per-month distributional snapshot.
-7. **Cross-check nearby concepts** — if multiple related concepts (e.g.,
-   all labs from the same panel) drift simultaneously in the same month,
-   the cause is almost certainly ETL / ingestion / vendor-side, not
-   clinical.
-8. **Document and act** — the anomaly and regime months are precise
-   enough to line up against ETL logs, vendor change notices, or
-   protocol updates. If the drift was expected (e.g., new site added),
-   consider treating the current regime as the new baseline for
-   downstream analyses.
+1. Sort `_drift_summary.csv` by `priority_score`, descending.
+2. Read `pattern_type` and `pattern_tags`, and pick a chart from the table
+   above.
+3. Read `regime_change_months` and `regime_lengths_months` for the timeline
+   of persistent changes, and `extreme_months` / `anomalous_months` for
+   single months.
+4. Confirm the size of the change with `max_psi_*`, `max_wasserstein_*` (in
+   measurement units) and `delta_*_pct`.
+5. Drill down with `_drift_monthly.csv` and `_drift_histogram.csv`.
+6. Compare the per-concept rows with the pooled `_overall` rows: a shift that
+   appears in individual concepts but not in the pooled view often reflects
+   records moving between concept ids.
+7. Check related concepts: several concepts shifting in the same month
+   usually points to an ETL, ingestion or vendor change rather than a
+   clinical one.
 
 # Known limitations
 
-- **Ineligible months create implicit gaps.** `bcp` treats the sequence of
-  eligible months as contiguous even if calendar months are missing
-  between them. For sparse concepts, a gap of many months followed by
-  new data may be modeled as continuous change rather than a discontinuity.
-- **`bcp` is stochastic.** MCMC-based methods produce slightly different
-  posteriors on each run. If exact reproducibility is required, wrap
-  `executeDqChecks()` in a `set.seed()` call.
-- **PSI is unbounded above** and can produce very large values (10+) for
-  distributions with disjoint support. Cap for visualization purposes.
-- **Drift is currently computed per (concept, unit) independently.** A
-  unit switch (e.g., mg/dL → mmol/L) will appear as two separate groups,
-  each with its own baseline — not as drift within a single group.
+- **Calendar gaps are collapsed.** Missing or insufficient months are
+  skipped, so the segmentation, Hampel window, Mann-Kendall test and lag-12
+  autocorrelation treat the eligible months as consecutive. For sparse
+  concepts, lag 12 may not correspond to one year.
+- **Current-regime comparisons are in-sample.** A month is part of its own
+  regime pool, which lowers `psi_current`; likewise the Wasserstein
+  threshold is derived from origin months compared with a pool that contains
+  them.
+- **PSI depends on sample size** (see above).
+- **Dip test on discrete data.** Integer-valued or heavily tied measurements
+  (heart rate, blood pressure, SpO2, scores) can make `diptest::dip.test`
+  reject unimodality for unimodal data, and the origin and last-regime pools
+  usually differ in size, so `bimodal_change` should be confirmed visually.
+- **Mann-Kendall p-values** ignore autocorrelation in the monthly series and
+  are therefore optimistic.
+- **Units are analyzed separately.** A unit switch (for example mg/dL to
+  mmol/L) produces two groups with their own baselines rather than drift
+  within one group.
+- **Cache reuse.** With `resume = TRUE`, drift replays against the cached
+  query result; delete the `.andromeda` file after changing the SQL, concept
+  set, cohort or filters.
 
 # References
 
-- Barry, D., & Hartigan, J. A. (1993). A Bayesian analysis for change point problems. *JASA*, 88(421), 309–319.
-- Erdman, C., & Emerson, J. W. (2007). bcp: An R package for performing a Bayesian analysis of change point problems. *Journal of Statistical Software*, 23(3).
-- Sáez, C., Gutiérrez-Sacristán, A., Kohane, I., García-Gómez, J. M., & Avillach, P. (2020). EHRtemporalVariability: delineating temporal data-set shifts in electronic health records. *GigaScience*, 9(8), giaa079.
-- Taplin, R., & Hunt, C. (2019). The population accuracy index: a new measure of population stability for model monitoring. *Risks*, 7(2), 53.
+- Hampel, F. R. (1974). The influence curve and its role in robust
+  estimation. *Journal of the American Statistical Association*, 69(346),
+  383–393.
+- Hartigan, J. A., & Hartigan, P. M. (1985). The dip test of unimodality.
+  *The Annals of Statistics*, 13(1), 70–84.
+- Haynes, K., Fearnhead, P., & Eckley, I. A. (2017). A computationally
+  efficient nonparametric approach for changepoint detection. *Statistics
+  and Computing*, 27(5), 1293–1305.
+- Iglewicz, B., & Hoaglin, D. C. (1993). *How to Detect and Handle
+  Outliers*. ASQC Quality Press.
+- Kendall, M. G. (1975). *Rank Correlation Methods* (4th ed.). Charles
+  Griffin.
+- Killick, R., Fearnhead, P., & Eckley, I. A. (2012). Optimal detection of
+  changepoints with a linear computational cost. *Journal of the American
+  Statistical Association*, 107(500), 1590–1598.
+- Lin, J. (1991). Divergence measures based on the Shannon entropy. *IEEE
+  Transactions on Information Theory*, 37(1), 145–151.
+- Mann, H. B. (1945). Nonparametric tests against trend. *Econometrica*,
+  13(3), 245–259.
+- Sáez, C., Gutiérrez-Sacristán, A., Kohane, I., García-Gómez, J. M., &
+  Avillach, P. (2020). EHRtemporalVariability: delineating temporal data-set
+  shifts in electronic health records. *GigaScience*, 9(8), giaa079.
+- Taplin, R., & Hunt, C. (2019). The population accuracy index: a new
+  measure of population stability for model monitoring. *Risks*, 7(2), 53.
+- Zhang, N. R., & Siegmund, D. O. (2007). A modified Bayes information
+  criterion with applications to the analysis of comparative genomic
+  hybridization data. *Biometrics*, 63(1), 22–32.

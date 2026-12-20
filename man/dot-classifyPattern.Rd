@@ -25,7 +25,8 @@ primary label, in order:
 `stable` (short-circuit) > `bimodal_change` > `seasonal` >
 `transient_anomalies` > `scale_shift` > `tail_shift` > `location_shift` >
 `monotonic_trend` > `step_change` > `gradual_drift` (fallback).
-Distributional patterns win over temporal ones because they specify the
-shape of the shift, which drives visualization choice in the dashboard.
+Shape labels (scale/tail/location) take precedence over the generic
+`monotonic_trend` and `step_change` labels because they specify the kind of
+shift, which drives visualization choice in the dashboard.
 }
 \keyword{internal}

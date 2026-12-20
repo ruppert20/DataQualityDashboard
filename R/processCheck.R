@@ -76,7 +76,7 @@ calculate_mode <- function(x) {
 #' @param outputFolder              The folder to output logs and SQL files to.
 #' @param patEncSql                 The SQL for patient and encounter statistics
 #' @param cdmVersion                The CDM version (e.g., "5.3", "5.4")
-#' @param resume                    If TRUE and a per-check Andromeda cache file already exists at `<baseFilePath>.andromeda`, load it and skip re-running the SQL query. If FALSE, or if no cache file is present, run the query and (re)write the cache. Cached Andromeda files are keyed by check name; changing the SQL for a check requires deleting the corresponding `.andromeda` file to avoid loading stale results.
+#' @param resume                    If TRUE and a per-check Andromeda cache file already exists at `<baseFilePath>.andromeda`, load it and skip re-running the SQL query. If FALSE, or if no cache file is present, run the query and (re)write the cache. Cached Andromeda files are keyed only by file name (`<conceptName>_<cdmTable>_<checkName>`); after changing the SQL, concept set, cohort or filters of a check, delete the corresponding `.andromeda` file to avoid loading stale results.
 #' @param computeDrift              Whether to run the temporal drift extension on numeric checks. Default TRUE.
 #' @param minRegimeMonths           Minimum months required for a regime, enforced natively by changepoint.np during segmentation (minseglen). Default 3.
 #' @param maxOriginPoolSize         Maximum size of the origin reference pool for Wasserstein / PSI / JSD comparisons; see `.computeDrift` for details. Default 500000.
@@ -145,32 +145,31 @@ calculate_mode <- function(x) {
         # marker that runCheck.R renders into the SQL. Appended with the CDM
         # table name so filenames disambiguate between checks that share a
         # concept set across the MEASUREMENT and OBSERVATION domains.
-        query_name <- stringr::str_extract(sql, "XXXQUERYNAME___[A-z_0-9_]+XXX")
+        query_name <- stringr::str_extract(sql, "XXXQUERYNAME___[A-Za-z0-9_]+XXX")
         query_name <- stringr::str_replace(query_name, "^XXXQUERYNAME___", "")
         query_name <- stringr::str_replace(query_name, "XXX$", "")
+        # check_name labels the pooled "<check_name>_overall" rows in the outputs
         check_name <- paste(query_name,
                             tolower(check["cdmTableName"]),
                             sep = "_")
-
-        # Lowercased so column names in the Andromeda result table match the
-        # unquoted references used by the R-side dplyr chains below
-        # (value_as_number, person_id, measurement_datetime, ...). SqlRender
-        # has already handled the dialect translation and date-column
-        # substitution before this point.
-        querySQL <- tolower(sql)
+        # File names also carry the DQ check name (numericStats / conceptStats)
+        # so two checks defined on the same concept set and table (for example
+        # IC3_gcs_score, which has both) never share an Andromeda cache or
+        # overwrite each other's CSV outputs.
+        file_stem <- paste(check_name, checkDescription$checkName, sep = "_")
 
         # define base file path
-        baseFilePath <- file.path(outputFolder, check_name)
+        baseFilePath <- file.path(outputFolder, file_stem)
         andromedaFile <- paste0(baseFilePath, ".andromeda")
 
         if (resume && file.exists(andromedaFile)) {
           # Reuse a previously materialised query result. Assumes the cache
           # matches the current SQL for this check; callers who change SQL
           # should delete the corresponding .andromeda file.
-          ParallelLogger::logInfo(sprintf("Resuming %s from Andromeda", check_name))
+          ParallelLogger::logInfo(sprintf("Resuming %s from Andromeda", file_stem))
           andromedaObject <- Andromeda::loadAndromeda(andromedaFile)
         } else {
-          ParallelLogger::logInfo(sprintf("Running %s Query", check_name))
+          ParallelLogger::logInfo(sprintf("Running %s Query", file_stem))
 
           # Stream query results into an Andromeda-backed table so the
           # working set never has to fit fully in R memory. `appendToTable`
@@ -179,13 +178,24 @@ calculate_mode <- function(x) {
 
           DatabaseConnector::querySqlToAndromeda(
             connection = connection,
-            sql = querySQL,
+            sql = sql,
             andromeda = andromedaObject,
             andromedaTableName = "query_result",
             errorReportFile = errorReportFile,
             snakeCaseToCamelCase = FALSE,
             appendToTable = FALSE
           )
+
+          # Some platforms (e.g. Oracle, Snowflake) return upper-case column
+          # names. Lowercase only the result's column names so they match the
+          # unquoted references in the dplyr chains below (value_as_number,
+          # person_id, measurement_date, ...); the SQL itself is sent as is,
+          # so schema names and literals in additionalSQLFilters keep their case.
+          resultColumns <- colnames(andromedaObject$query_result)
+          if (!identical(resultColumns, tolower(resultColumns))) {
+            andromedaObject$query_result <- andromedaObject$query_result %>%
+              dplyr::rename_with(tolower)
+          }
 
           # Persist to disk so a subsequent run with `resume = TRUE` can skip
           # the query. `maintainConnection = TRUE` keeps the returned
@@ -234,8 +244,8 @@ calculate_mode <- function(x) {
               percent_patients = numeric(0),
               percent_visits = numeric(0),
               percent_missing = numeric(0),
-              min_date = as.POSIXct(character(0)),
-              max_date = as.POSIXct(character(0))
+              min_date = as.Date(character(0)),
+              max_date = as.Date(character(0))
             )
           } else {
             # Compute statistics in R (data already collected from Andromeda)
@@ -255,12 +265,12 @@ calculate_mode <- function(x) {
                               median_absolute_deviation = mad(value_as_number, na.rm = TRUE),
                               number_of_measurements = dplyr::n(),
                               number_of_patients = dplyr::n_distinct(person_id),
-                              number_of_visits = dplyr::n_distinct(visit_occurrence_id),
+                              number_of_visits = dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE),
                               percent_patients = round(dplyr::n_distinct(person_id) / patEncResult$persons[1] * 100, 2),
-                              percent_visits = round(dplyr::n_distinct(visit_occurrence_id) / patEncResult$encounters[1] * 100, 2),
+                              percent_visits = round(dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE) / patEncResult$encounters[1] * 100, 2),
                               percent_missing = round(sum(is.na(value_as_number)) / dplyr::n() * 100, 2),
-                              min_date = min(measurement_datetime),
-                              max_date = max(measurement_datetime)
+                              min_date = min(measurement_date),
+                              max_date = max(measurement_date)
                             ) %>% dplyr::ungroup(), qData %>%
                             dplyr::group_by(unit_concept_id) %>%
                             dplyr::summarise(
@@ -277,12 +287,12 @@ calculate_mode <- function(x) {
                               median_absolute_deviation = mad(value_as_number, na.rm = TRUE),
                               number_of_measurements = dplyr::n(),
                               number_of_patients = dplyr::n_distinct(person_id),
-                              number_of_visits = dplyr::n_distinct(visit_occurrence_id),
+                              number_of_visits = dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE),
                               percent_patients = round(dplyr::n_distinct(person_id) / patEncResult$persons[1] * 100, 2),
-                              percent_visits = round(dplyr::n_distinct(visit_occurrence_id) / patEncResult$encounters[1] * 100, 2),
+                              percent_visits = round(dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE) / patEncResult$encounters[1] * 100, 2),
                               percent_missing = round(sum(is.na(value_as_number)) / dplyr::n() * 100, 2),
-                              min_date = min(measurement_datetime),
-                              max_date = max(measurement_datetime)
+                              min_date = min(measurement_date),
+                              max_date = max(measurement_date)
                             ) %>% dplyr::ungroup() %>%
                             dplyr::mutate(measurement_concept_id=paste(check_name, "overall", sep='_')))
 
@@ -293,21 +303,21 @@ calculate_mode <- function(x) {
                             dplyr::summarise(
                               number_of_measurements = dplyr::n(),
                               number_of_patients = dplyr::n_distinct(person_id),
-                              number_of_visits = dplyr::n_distinct(visit_occurrence_id),
+                              number_of_visits = dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE),
                               percent_patients = round(dplyr::n_distinct(person_id) / patEncResult$persons[1] * 100, 2),
-                              percent_visits = round(dplyr::n_distinct(visit_occurrence_id) / patEncResult$encounters[1] * 100, 2),
-                              min_date = min(measurement_datetime),
-                              max_date = max(measurement_datetime)
+                              percent_visits = round(dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE) / patEncResult$encounters[1] * 100, 2),
+                              min_date = min(measurement_date),
+                              max_date = max(measurement_date)
                             ) %>% dplyr::ungroup() %>% dplyr::mutate(percent_missing = NA), qData %>%
                             dplyr::summarise(
                               number_of_measurements = dplyr::n(),
                               number_of_patients = dplyr::n_distinct(person_id),
-                              number_of_visits = dplyr::n_distinct(visit_occurrence_id),
+                              number_of_visits = dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE),
                               percent_patients = round(dplyr::n_distinct(person_id) / patEncResult$persons[1] * 100, 2),
-                              percent_visits = round(dplyr::n_distinct(visit_occurrence_id) / patEncResult$encounters[1] * 100, 2),
+                              percent_visits = round(dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE) / patEncResult$encounters[1] * 100, 2),
                               percent_missing = round(sum(is.na(value_as_concept_id)) / dplyr::n() * 100, 2),
-                              min_date = min(measurement_datetime),
-                              max_date = max(measurement_datetime)
+                              min_date = min(measurement_date),
+                              max_date = max(measurement_date)
                             )%>%
                             dplyr::mutate(measurement_concept_id=paste(check_name, "overall", sep='_'), value_as_concept_id=NA)),
                         paste(baseFilePath, 'value_as_concept_stats.csv', sep='_'), row.names = FALSE)
@@ -325,6 +335,7 @@ calculate_mode <- function(x) {
               tryCatch(
                 withCallingHandlers(
                   .computeDrift(qData = qData, baseFilePath = baseFilePath,
+                                bucketName = check_name,
                                 minRegimeMonths = minRegimeMonths,
                                 maxOriginPoolSize = maxOriginPoolSize,
                                 memoryBudgetBytes = driftMemoryBudgetBytes,
@@ -356,8 +367,8 @@ calculate_mode <- function(x) {
               number_of_visits = integer(0),
               percent_patients = numeric(0),
               percent_visits = numeric(0),
-              min_date = as.POSIXct(character(0)),
-              max_date = as.POSIXct(character(0))
+              min_date = as.Date(character(0)),
+              max_date = as.Date(character(0))
             )
           } else {
             # Compute statistics in R (data already collected from Andromeda)
@@ -366,20 +377,20 @@ calculate_mode <- function(x) {
                             dplyr::summarise(
                               number_of_measurements = dplyr::n(),
                               number_of_patients = dplyr::n_distinct(person_id),
-                              number_of_visits = dplyr::n_distinct(visit_occurrence_id),
+                              number_of_visits = dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE),
                               percent_patients = round(dplyr::n_distinct(person_id) / patEncResult$persons[1] * 100, 2),
-                              percent_visits = round(dplyr::n_distinct(visit_occurrence_id) / patEncResult$encounters[1] * 100, 2),
-                              min_date = min(measurement_datetime),
-                              max_date = max(measurement_datetime)
+                              percent_visits = round(dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE) / patEncResult$encounters[1] * 100, 2),
+                              min_date = min(measurement_date),
+                              max_date = max(measurement_date)
                             ) %>% dplyr::ungroup(), qData %>%
                             dplyr::summarise(
                               number_of_measurements = dplyr::n(),
                               number_of_patients = dplyr::n_distinct(person_id),
-                              number_of_visits = dplyr::n_distinct(visit_occurrence_id),
+                              number_of_visits = dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE),
                               percent_patients = round(dplyr::n_distinct(person_id) / patEncResult$persons[1] * 100, 2),
-                              percent_visits = round(dplyr::n_distinct(visit_occurrence_id) / patEncResult$encounters[1] * 100, 2),
-                              min_date = min(measurement_datetime),
-                              max_date = max(measurement_datetime)
+                              percent_visits = round(dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE) / patEncResult$encounters[1] * 100, 2),
+                              min_date = min(measurement_date),
+                              max_date = max(measurement_date)
                             ) %>%
                             dplyr::mutate(measurement_concept_id=paste(check_name, "overall", sep='_')))
           }
@@ -401,8 +412,8 @@ calculate_mode <- function(x) {
           # down to the backing store returns only one row per group.
           timeQuery <- andromedaObject$query_result %>%
             dplyr::mutate(
-              year = strftime(measurement_datetime, "%Y"),
-              month = strftime(measurement_datetime, "%m")
+              year = strftime(measurement_date, "%Y"),
+              month = strftime(measurement_date, "%m")
             )
 
           if (grepl('VALUE_AS_NUMBER_CHECK', sql, TRUE)) {
@@ -422,7 +433,7 @@ calculate_mode <- function(x) {
                   max = max(value_as_number, na.rm = TRUE),
                   sum_x = sum(value_as_number, na.rm = TRUE),
                   sum_xx = sum(value_as_number * value_as_number, na.rm = TRUE),
-                  n_val = sum(!is.na(value_as_number))
+                  n_val = sum(as.integer(!is.na(value_as_number)), na.rm = TRUE)
                 ) %>%
                 dplyr::ungroup() %>%
                 dplyr::collect() %>%
@@ -438,7 +449,7 @@ calculate_mode <- function(x) {
                   max = max(value_as_number, na.rm = TRUE),
                   sum_x = sum(value_as_number, na.rm = TRUE),
                   sum_xx = sum(value_as_number * value_as_number, na.rm = TRUE),
-                  n_val = sum(!is.na(value_as_number))
+                  n_val = sum(as.integer(!is.na(value_as_number)), na.rm = TRUE)
                 ) %>%
                 dplyr::ungroup() %>%
                 dplyr::collect() %>%

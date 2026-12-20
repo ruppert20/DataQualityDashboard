@@ -99,6 +99,7 @@
       # Get date columns for this table from configuration
       tableName <- check["cdmTableName"]
       dateColConfig <- .getDateColumns(tableName, cdmVersion)
+      cohortCols <- .getCohortFilterColumns(dateColConfig, cohortFilterType, cohortHasDatetime)
 
       params <- c(
         list(dbms = connectionDetails$dbms),
@@ -117,6 +118,7 @@
         list(datetimeColumn = ifelse(is.na(dateColConfig$datetimeColumn), dateColConfig$dateColumn, dateColConfig$datetimeColumn)),
         list(endDateColumn = ifelse(is.na(dateColConfig$endDateColumn), "", dateColConfig$endDateColumn)),
         list(endDatetimeColumn = ifelse(is.na(dateColConfig$endDatetimeColumn), "", dateColConfig$endDatetimeColumn)),
+        cohortCols,
         unlist(columns, recursive = FALSE)
       )
 

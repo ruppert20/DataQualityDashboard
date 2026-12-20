@@ -2,17 +2,21 @@
 % Please edit documentation in R/computeDrift.R
 \name{.computeDrift}
 \alias{.computeDrift}
-\title{Compute data drift metrics for a numeric CDM field.}
+\title{Compute temporal drift metrics for a numeric CDM field.}
 \usage{
 .computeDrift(
   qData,
   baseFilePath,
+  bucketName = basename(baseFilePath),
   minMonthObs = 30,
-  originWindowMonths = 12,
   nBins = 10,
-  bcpThreshold = 0.5,
+  changepointPenalty = "MBIC",
   driftPsiThreshold = 0.25,
+  wassersteinAnomalyMultiplier = 3,
+  hampelWindowMonths = 6L,
+  hampelThreshold = 3.5,
   minRegimeMonths,
+  maxOriginPoolSize = 500000L,
   memoryBudgetBytes = Inf,
   safetyFactor = 5,
   driftLogLevel = "normal"
@@ -21,36 +25,77 @@
 \arguments{
 \item{qData}{data frame collected from Andromeda; must contain
 columns measurement_concept_id, unit_concept_id,
-measurement_datetime, value_as_number.}
+measurement_date, value_as_number. Months are taken
+from the (required) date column.}
 
 \item{baseFilePath}{file path prefix (same convention as numeric_stats).}
 
-\item{minMonthObs}{minimum non-NA observations for a month to be
-included in drift computation (default 30).}
+\item{bucketName}{Label for the pooled rows, which are written with
+`measurement_concept_id = "<bucketName>_overall"`
+to match the numeric_stats roll-up rows. Defaults
+to `basename(baseFilePath)`.}
 
-\item{originWindowMonths}{months used to build the fixed origin baseline
-(default 12).}
+\item{minMonthObs}{Minimum non-NA observations for a month to be
+included in drift computation. Default 30.}
 
-\item{nBins}{number of quantile bins for PSI/JSD (default 10).}
+\item{nBins}{Requested number of quantile bins for PSI and JSD.
+The realised bin count can be lower if the origin
+baseline has ties at the quantile breakpoints.
+Default 10.}
 
-\item{bcpThreshold}{posterior probability above which a month starts
-a new regime (default 0.5).}
+\item{changepointPenalty}{Penalty rule passed to `changepoint.np::cpt.np`.
+Default "MBIC" (Modified BIC), which is
+conservative and preferred for data-quality use
+where false-positive regime detections are more
+costly than missing minor shifts.}
 
-\item{driftPsiThreshold}{PSI threshold for the anomaly flag (default 0.25).}
+\item{driftPsiThreshold}{PSI threshold for the anomaly flag. Default 0.25.}
 
-\item{minRegimeMonths}{minimum duration (in months) for a bcp-detected
-segment to count as a real regime. Segments
-shorter than this are merged into an adjacent
-regime and the affected months are flagged as
-anomalies instead. Default 3.}
+\item{wassersteinAnomalyMultiplier}{Multiplier applied to the maximum
+Wasserstein-against-origin observed among the
+origin baseline months. A month whose
+`wasserstein_origin` exceeds this threshold is
+OR-flagged as an anomaly. Default 3.}
 
-\item{memoryBudgetBytes}{numeric byte figure. When the total observation
+\item{hampelWindowMonths}{Half-width (in months) of the rolling Hampel
+window used for single-month outlier detection.
+The effective window is
+`2 * hampelWindowMonths + 1`. Default 6.}
+
+\item{hampelThreshold}{Multiplier applied to the scaled rolling MAD
+(MAD * 1.4826) that defines an extreme month.
+Default 3.5, following Iglewicz & Hoaglin (1993).}
+
+\item{minRegimeMonths}{Minimum duration (in months) for a regime,
+enforced natively by `changepoint.np::cpt.np`
+via `minseglen`. Default 3.}
+
+\item{maxOriginPoolSize}{Maximum number of values to keep in either the
+origin reference pool (used for `*_origin`
+Wasserstein / PSI / JSD comparisons) or a
+current-regime pool (used for `*_current`
+comparisons). When either pool holds more values
+than this, a reproducibly-seeded random
+subsample without replacement is drawn once per
+(concept, unit, pool) and used as the reference
+for every subsequent monthly comparison against
+that pool. Wasserstein-1 in one dimension
+converges quickly enough that a 200k-500k
+subsample is within a few percent of the
+full-pool value for typical measurement
+distributions, and capping cuts the O(m + n)
+per-month cost roughly proportionally. Pass
+`Inf` to disable capping and use the full pools.
+Default 500000.}
+
+\item{memoryBudgetBytes}{Numeric byte figure. When the total observation
 count for a (concept, unit) group would push
-memory past `budget / (8 * safetyFactor)`,
-months are subsampled to fit. `Inf` (default)
-disables subsampling.}
+memory past `budget / (8 * safetyFactor)` (8 is
+the size of an R double in bytes), months are
+subsampled to fit. `Inf` (default) disables
+subsampling.}
 
-\item{safetyFactor}{overhead multiplier applied to the raw
+\item{safetyFactor}{Overhead multiplier applied to the raw
 byte-per-value figure to account for dplyr
 intermediate copies, Wasserstein sort buffers,
 and per-row data.frame overhead. Default 5.}
@@ -59,16 +104,52 @@ and per-row data.frame overhead. Default 5.}
 invisibly, a list with elements `monthly`, `summary`, `histogram`.
 }
 \description{
-Extension of the numeric_stats analysis. Reuses the same collected Andromeda
-frame (qData) that numeric_stats consumes, splits it by
-(measurement_concept_id, unit_concept_id) and computes per-month distributional
-comparisons against (a) a fixed origin baseline and (b) a rolling current
-regime baseline. Uses bcp for probabilistic regime detection.
+Extension of the numeric_stats analysis. Reuses the collected Andromeda
+frame (qData) that numeric_stats consumes, groups it by
+(measurement_concept_id, unit_concept_id), and computes per-month
+distributional comparisons against both the concept's first-regime baseline
+and each month's own containing-regime baseline.
 }
 \details{
-Produces three CSVs alongside the existing `_stats.csv` outputs:
-  * `<baseFilePath>_drift_monthly.csv`   - per (concept, unit, year_month)
-  * `<baseFilePath>_drift_summary.csv`   - per (concept, unit)
-  * `<baseFilePath>_drift_histogram.csv` - per (concept, unit, year_month, bin)
+Detection pipeline:
+  * Change-point segmentation: `changepoint.np::cpt.np` with PELT and a
+    non-parametric empirical-distribution cost, applied to monthly medians.
+    Non-parametric cost makes no distributional assumption; using medians
+    (rather than means) as the input keeps isolated single-month outliers
+    from opening spurious regimes. `minRegimeMonths` is enforced natively
+    by `minseglen` during segmentation. Refs: Killick, Fearnhead & Eckley
+    (2012) for PELT; Haynes, Fearnhead & Eckley (2017) for the
+    non-parametric cost.
+  * Origin baseline: the pooled raw values of the first regime (R1)
+    identified by the change-point detector. Because R1 is single-regime
+    by construction, the reference distribution used for all
+    `*_origin` comparisons is coherent (does not straddle a regime
+    boundary).
+  * Individual-month outlier flag: Hampel filter (Hampel 1974; Iglewicz &
+    Hoaglin 1993) applied to monthly means, with a rolling window of
+    `hampelWindowMonths` on each side and a threshold of `hampelThreshold`
+    scaled-MAD units. Reported per month via `is_extreme_month`.
+  * Anomaly flag: OR of two conditions -- PSI against the current regime
+    above `driftPsiThreshold` (0.25 = "major shift" per common industry
+    use), or Wasserstein-1 distance to the origin baseline above a
+    data-driven threshold defined as `wassersteinAnomalyMultiplier` times
+    the maximum Wasserstein observed within the origin baseline itself.
+    Extreme-month and regime-start months are excluded from the anomaly
+    set so each month carries at most one flag.
+
+Per (concept, unit) group, emits three CSVs alongside the existing
+`_stats.csv` outputs:
+  * `<baseFilePath>_drift_monthly.csv`   -- per (concept, unit, year_month)
+  * `<baseFilePath>_drift_summary.csv`   -- per (concept, unit)
+  * `<baseFilePath>_drift_histogram.csv` -- per (concept, unit, year_month, bin)
+
+`baseFilePath` is `<outputFolder>/<conceptName>_<cdmTable>_numericStats`.
+Each CSV additionally contains rows for the pooled bucket-by-unit grouping,
+with `measurement_concept_id = "<bucketName>_overall"`. This matches the
+roll-up convention used by numeric_stats in `aggregated_stats.csv` and
+`_numeric_time_stats.csv`. The pooled group runs the same pipeline over
+the union of raw values across all concepts sharing a unit within the
+bucket. Analysts filter by the `_overall` suffix on `measurement_concept_id`
+to select the per-concept or the pooled view.
 }
 \keyword{internal}

@@ -105,3 +105,133 @@
   # Fallback - should not happen for valid CDM tables
   NA_character_
 }
+
+#' Choose the record and cohort columns used by the cohort period filter
+#'
+#' Datetime mode applies when `cohortFilterType` is "PersonDateTime", the
+#' cohort table has `cohort_start_datetime` / `cohort_end_datetime`, and the
+#' CDM table has a datetime column (and an end datetime column if it has an
+#' end date): records are compared on their start (and, when the table has
+#' one, end) datetime against the cohort datetimes.
+#' Otherwise (PersonDate, or PersonDateTime when either side lacks datetimes)
+#' records are compared on their start/end dates against the cohort dates.
+#' Date and datetime values are never mixed in one comparison, and no time of
+#' day is assumed for date-only values.
+#'
+#' @param dateColConfig      The list returned by `.getDateColumns()`
+#' @param cohortFilterType   "PersonOnly", "PersonDate" or "PersonDateTime"
+#' @param cohortHasDatetime  Whether the cohort table has datetime columns
+#'
+#' @return A list with recordStartColumn, recordEndColumn ("" when the table
+#'   has no end column for the chosen mode), cohortStartColumn,
+#'   cohortEndColumn and useDatetime
+#'
+#' @keywords internal
+#'
+.getCohortFilterColumns <- function(dateColConfig, cohortFilterType, cohortHasDatetime) {
+  blankIfNa <- function(x) if (length(x) == 0 || is.na(x)) "" else x
+  useDatetime <- identical(cohortFilterType, "PersonDateTime") &&
+    isTRUE(cohortHasDatetime) &&
+    !is.na(dateColConfig$datetimeColumn) &&
+    # an end date without a matching end datetime cannot be compared in datetime mode
+    !(!is.na(dateColConfig$endDateColumn) && is.na(dateColConfig$endDatetimeColumn))
+  if (useDatetime) {
+    list(
+      recordStartColumn = dateColConfig$datetimeColumn,
+      recordEndColumn = blankIfNa(dateColConfig$endDatetimeColumn),
+      cohortStartColumn = "cohort_start_datetime",
+      cohortEndColumn = "cohort_end_datetime",
+      useDatetime = TRUE
+    )
+  } else {
+    list(
+      recordStartColumn = blankIfNa(dateColConfig$dateColumn),
+      recordEndColumn = blankIfNa(dateColConfig$endDateColumn),
+      cohortStartColumn = "cohort_start_date",
+      cohortEndColumn = "cohort_end_date",
+      useDatetime = FALSE
+    )
+  }
+}
+
+#' Decide whether the cohort table supports datetime filtering
+#'
+#' Datetime mode is used only when the cohort table has both
+#' `cohort_start_datetime` and `cohort_end_datetime` columns and every row of
+#' the requested cohort has both values populated. A cohort whose datetimes
+#' are missing for some rows would otherwise silently drop those rows'
+#' records, because comparisons against NULL are never true. Otherwise the
+#' date columns are used and a warning reports why.
+#'
+#' @param connection            A DatabaseConnector connection
+#' @param cohortDatabaseSchema  Schema of the cohort table
+#' @param cohortTableName       Name of the cohort table
+#' @param cohortDefinitionId    The cohort definition id
+#'
+#' @return TRUE to use datetime columns, FALSE to use date columns
+#'
+#' @keywords internal
+#'
+.detectCohortDatetime <- function(connection, cohortDatabaseSchema, cohortTableName, cohortDefinitionId) {
+  cohortCols <- tryCatch(
+    DatabaseConnector::dbListFields(
+      conn = connection,
+      name = cohortTableName,
+      databaseSchema = cohortDatabaseSchema
+    ),
+    error = function(e) {
+      ParallelLogger::logWarn(sprintf("Could not get cohort table columns: %s", e$message))
+      character(0)
+    }
+  )
+  if (!all(c("cohort_start_datetime", "cohort_end_datetime") %in% tolower(cohortCols))) {
+    ParallelLogger::logWarn(paste(
+      "cohortFilterType = 'PersonDateTime' but the cohort table has no cohort_start_datetime /",
+      "cohort_end_datetime columns; records are filtered on cohort_start_date / cohort_end_date instead."
+    ))
+    return(FALSE)
+  }
+
+  counts <- tryCatch(
+    DatabaseConnector::renderTranslateQuerySql(
+      connection = connection,
+      sql = "SELECT COUNT_BIG(*) AS n_rows,
+               COUNT_BIG(cohort_start_datetime) AS n_start_datetime,
+               COUNT_BIG(cohort_end_datetime) AS n_end_datetime
+             FROM @cohort_database_schema.@cohort_table
+             WHERE cohort_definition_id IN (@cohort_definition_id);",
+      cohort_database_schema = cohortDatabaseSchema,
+      cohort_table = cohortTableName,
+      cohort_definition_id = paste(cohortDefinitionId, collapse = ", "),
+      snakeCaseToCamelCase = TRUE
+    ),
+    error = function(e) {
+      ParallelLogger::logWarn(sprintf("Could not count populated cohort datetimes: %s", e$message))
+      NULL
+    }
+  )
+  if (is.null(counts) || nrow(counts) == 0) {
+    ParallelLogger::logWarn("Records are filtered on cohort_start_date / cohort_end_date.")
+    return(FALSE)
+  }
+  nRows <- as.numeric(counts$nRows[1])
+  nStart <- as.numeric(counts$nStartDatetime[1])
+  nEnd <- as.numeric(counts$nEndDatetime[1])
+  if (nRows == 0) {
+    ParallelLogger::logWarn(sprintf(
+      "Cohort %s has no rows in %s.%s; records are filtered on cohort dates.",
+      paste(cohortDefinitionId, collapse = ", "), cohortDatabaseSchema, cohortTableName))
+    return(FALSE)
+  }
+  if (nStart < nRows || nEnd < nRows) {
+    ParallelLogger::logWarn(sprintf(paste(
+      "cohortFilterType = 'PersonDateTime' but the cohort datetimes are not fully populated",
+      "(%.0f rows; %.0f with cohort_start_datetime, %.0f with cohort_end_datetime);",
+      "records are filtered on cohort_start_date / cohort_end_date instead."),
+      nRows, nStart, nEnd))
+    return(FALSE)
+  }
+  ParallelLogger::logInfo(sprintf(
+    "Cohort datetimes populated for all %.0f cohort rows; records are filtered on start/end datetimes.", nRows))
+  TRUE
+}

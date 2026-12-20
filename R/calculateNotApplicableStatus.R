@@ -95,38 +95,48 @@
 #'
 #' @keywords internal
 .calculateNotApplicableStatus <- function(checkResults) {
+  # Table and field names come from user-editable threshold CSVs whose
+  # capitalization can differ between levels (e.g. "MEASUREMENT" in the
+  # table/field files vs "Measurement" in a concept row). Match on upper-cased
+  # keys so the lookups below do not depend on capitalization; the displayed
+  # cdmTableName / cdmFieldName values are left unchanged.
+  checkResults <- checkResults %>%
+    dplyr::mutate(
+      .tableKey = toupper(.data$cdmTableName),
+      .fieldKey = toupper(.data$cdmFieldName)
+    )
+
   # Look up missing tables and add variable tableIsMissing to checkResults
   missingTables <- checkResults %>%
     dplyr::filter(
       .data$checkName == "cdmTable"
     ) %>%
-    dplyr::mutate(
-      .data$cdmTableName,
-      tableIsMissing = .data$failed == 1,
-      .keep = "none"
-    )
+    dplyr::transmute(
+      .data$.tableKey,
+      tableIsMissing = .data$failed == 1
+    ) %>%
+    dplyr::distinct()
 
   # Look up missing fields and add variable fieldIsMissing to checkResults
   missingFields <- checkResults %>%
     dplyr::filter(
       .data$checkName == "cdmField"
     ) %>%
-    dplyr::mutate(
-      .data$cdmTableName,
-      .data$cdmFieldName,
-      fieldIsMissing = .data$failed == 1,
-      .keep = "none"
-    )
+    dplyr::transmute(
+      .data$.tableKey,
+      .data$.fieldKey,
+      fieldIsMissing = .data$failed == 1
+    ) %>%
+    dplyr::distinct()
 
   # Look up empty tables and add variable tableIsEmpty to checkResults
   emptyTables <- checkResults %>%
     dplyr::filter(
       .data$checkName == "measureValueCompleteness"
     ) %>%
-    dplyr::mutate(
-      .data$cdmTableName,
-      tableIsEmpty = .data$numDenominatorRows == 0,
-      .keep = "none"
+    dplyr::transmute(
+      .data$.tableKey,
+      tableIsEmpty = .data$numDenominatorRows == 0
     ) %>%
     dplyr::distinct()
 
@@ -135,30 +145,30 @@
     dplyr::filter(
       .data$checkName == "measureValueCompleteness"
     ) %>%
-    dplyr::mutate(
-      .data$cdmTableName,
-      .data$cdmFieldName,
-      fieldIsEmpty = .data$numDenominatorRows == .data$numViolatedRows,
-      .keep = "none"
-    )
+    dplyr::transmute(
+      .data$.tableKey,
+      .data$.fieldKey,
+      fieldIsEmpty = .data$numDenominatorRows == .data$numViolatedRows
+    ) %>%
+    dplyr::distinct()
 
   # Assign notApplicable status
   checkResults <- checkResults %>%
     dplyr::left_join(
       missingTables,
-      by = "cdmTableName"
+      by = ".tableKey"
     ) %>%
     dplyr::left_join(
       missingFields,
-      by = c("cdmTableName", "cdmFieldName")
+      by = c(".tableKey", ".fieldKey")
     ) %>%
     dplyr::left_join(
       emptyTables,
-      by = "cdmTableName"
+      by = ".tableKey"
     ) %>%
     dplyr::left_join(
       emptyFields,
-      by = c("cdmTableName", "cdmFieldName")
+      by = c(".tableKey", ".fieldKey")
     ) %>%
     dplyr::mutate(
       tableIsMissing = dplyr::coalesce(.data$tableIsMissing, FALSE),
@@ -173,10 +183,10 @@
   checkResults$notApplicableReason <- NA
 
   conditionOccurrenceIsMissing <- missingTables %>%
-    dplyr::filter(.data$cdmTableName == "CONDITION_OCCURRENCE") %>%
+    dplyr::filter(.data$.tableKey == "CONDITION_OCCURRENCE") %>%
     dplyr::pull(.data$tableIsMissing)
   conditionOccurrenceIsEmpty <- emptyTables %>%
-    dplyr::filter(.data$cdmTableName == "CONDITION_OCCURRENCE") %>%
+    dplyr::filter(.data$.tableKey == "CONDITION_OCCURRENCE") %>%
     dplyr::pull(.data$tableIsEmpty)
   for (i in seq_len(nrow(checkResults))) {
     # Special rule for measureConditionEraCompleteness, which should be notApplicable if CONDITION_OCCURRENCE is empty
@@ -210,7 +220,7 @@
       failed = ifelse(.data$notApplicable == 1, 0, .data$failed),
       passed = ifelse(.data$failed == 0 & .data$isError == 0 & .data$notApplicable == 0, 1, 0)
     ) %>%
-    dplyr::select(-c("tableIsMissing", "fieldIsMissing", "tableIsEmpty", "fieldIsEmpty", "conceptIsMissing", "conceptAndUnitAreMissing"))
+    dplyr::select(-c(".tableKey", ".fieldKey", "tableIsMissing", "fieldIsMissing", "tableIsEmpty", "fieldIsEmpty", "conceptIsMissing", "conceptAndUnitAreMissing"))
 
   return(checkResults)
 }

@@ -48,8 +48,9 @@
 #'   * `<baseFilePath>_drift_summary.csv`   -- per (concept, unit)
 #'   * `<baseFilePath>_drift_histogram.csv` -- per (concept, unit, year_month, bin)
 #'
+#' `baseFilePath` is `<outputFolder>/<conceptName>_<cdmTable>_numericStats`.
 #' Each CSV additionally contains rows for the pooled bucket-by-unit grouping,
-#' with `measurement_concept_id = "IC3_<bucket>_overall"`. This matches the
+#' with `measurement_concept_id = "<bucketName>_overall"`. This matches the
 #' roll-up convention used by numeric_stats in `aggregated_stats.csv` and
 #' `_numeric_time_stats.csv`. The pooled group runs the same pipeline over
 #' the union of raw values across all concepts sharing a unit within the
@@ -58,8 +59,13 @@
 #'
 #' @param qData             data frame collected from Andromeda; must contain
 #'                          columns measurement_concept_id, unit_concept_id,
-#'                          measurement_datetime, value_as_number.
+#'                          measurement_date, value_as_number. Months are taken
+#'                          from the (required) date column.
 #' @param baseFilePath      file path prefix (same convention as numeric_stats).
+#' @param bucketName        Label for the pooled rows, which are written with
+#'                          `measurement_concept_id = "<bucketName>_overall"`
+#'                          to match the numeric_stats roll-up rows. Defaults
+#'                          to `basename(baseFilePath)`.
 #' @param minMonthObs       Minimum non-NA observations for a month to be
 #'                          included in drift computation. Default 30.
 #' @param nBins             Requested number of quantile bins for PSI and JSD.
@@ -123,6 +129,7 @@
 #' @keywords internal
 .computeDrift <- function(qData,
                           baseFilePath,
+                          bucketName = basename(baseFilePath),
                           minMonthObs = 30,
                           nBins = 10,
                           changepointPenalty = "MBIC",
@@ -166,8 +173,8 @@
   t_filter <- Sys.time()
   df <- qData %>%
     dplyr::filter(is.finite(.data$value_as_number),
-                  !is.na(.data$measurement_datetime)) %>%
-    dplyr::mutate(year_month = .toYearMonth(.data$measurement_datetime))
+                  !is.na(.data$measurement_date)) %>%
+    dplyr::mutate(year_month = .toYearMonth(.data$measurement_date))
   logn(sprintf(
     "[drift] filter+year_month done in %.1fs: %d rows survived (%.1f%%)",
     as.numeric(difftime(Sys.time(), t_filter, units = "secs")),
@@ -245,7 +252,7 @@
   # For each unit_concept_id present in the bucket, pool the raw values
   # across all concepts sharing that unit and run the drift pipeline over
   # the pooled distribution. The output rows carry
-  # `measurement_concept_id = "IC3_<bucket>_overall"`, matching the roll-up
+  # `measurement_concept_id = "<bucketName>_overall"`, matching the roll-up
   # convention that numeric_stats uses in aggregated_stats.csv and
   # numeric_time_stats.csv.
   #
@@ -256,8 +263,7 @@
   # between concept ids over time while the underlying measurement is
   # unchanged). Both are emitted so the analyst can choose the appropriate
   # view for a given clinical variable.
-  bucket_name <- basename(baseFilePath)
-  overall_cid <- paste0(bucket_name, "_overall")
+  overall_cid <- paste0(bucketName, "_overall")
   unit_key <- ifelse(is.na(df$unit_concept_id), "\x1fNA",
                      as.character(df$unit_concept_id))
   rows_by_unit <- split(seq_len(nrow(df)), unit_key)
@@ -340,7 +346,7 @@
 #'   filtered by the caller). Must contain columns value_as_number,
 #'   year_month, measurement_concept_id.
 #' @param cid `measurement_concept_id` label for the emitted rows. For a
-#'   pooled group this is `"IC3_<bucket>_overall"`.
+#'   pooled group this is `"<bucketName>_overall"`.
 #' @param uid `unit_concept_id` label for the emitted rows.
 #' @param minMonthObs,nBins,changepointPenalty,driftPsiThreshold,wassersteinAnomalyMultiplier,hampelWindowMonths,hampelThreshold,minRegimeMonths,memoryBudgetBytes,safetyFactor,driftLogLevel
 #'   See `.computeDrift`.
@@ -409,11 +415,17 @@
       big_cap, memoryBudgetBytes / 1024^2, safetyFactor))
     # Random subsample per month using base-R split+sample. Memory-efficient
     # (only allocates integer row indices, then subsets once at the end).
+    # Seeded per (concept, unit, month) so the subsample does not depend on
+    # processing order or on the caller's RNG state.
     rows_by_month <- split(seq_len(nrow(grp)), grp$year_month)
     kept_rows <- unlist(lapply(names(rows_by_month), function(m) {
       rows <- rows_by_month[[m]]
       cap <- per_month_cap[m]
-      if (length(rows) <= cap) rows else sample(rows, size = cap, replace = FALSE)
+      if (length(rows) <= cap) return(rows)
+      .withSeed(
+        .seedFromString(paste(cid, uid, m, "month-subsample", sep = "|")),
+        sample(rows, size = cap, replace = FALSE)
+      )
     }), use.names = FALSE)
     grp <- grp[sort(kept_rows), , drop = FALSE]
   }
@@ -590,10 +602,11 @@
       origin_n_obs_available > maxOriginPoolSize) {
     seed_str <- paste(as.character(cid), as.character(uid),
                       as.integer(maxOriginPoolSize), sep = "|")
-    set.seed(sum(utf8ToInt(seed_str)) %% .Machine$integer.max)
-    origin_values <- sample(origin_values,
-                            size = as.integer(maxOriginPoolSize),
-                            replace = FALSE)
+    origin_values <- .withSeed(
+      .seedFromString(seed_str),
+      sample(origin_values, size = as.integer(maxOriginPoolSize),
+             replace = FALSE)
+    )
     origin_pool_capped <- TRUE
     logn(sprintf(
       "%s origin pool capped: %d -> %d values (maxOriginPoolSize = %d)",
@@ -678,10 +691,11 @@
         length(regime_values) > maxOriginPoolSize) {
       seed_str <- paste(as.character(cid), as.character(uid),
                         as.integer(maxOriginPoolSize), "rid", rid, sep = "|")
-      set.seed(sum(utf8ToInt(seed_str)) %% .Machine$integer.max)
-      regime_values <- sample(regime_values,
-                              size = as.integer(maxOriginPoolSize),
-                              replace = FALSE)
+      regime_values <- .withSeed(
+        .seedFromString(seed_str),
+        sample(regime_values, size = as.integer(maxOriginPoolSize),
+               replace = FALSE)
+      )
       logn(sprintf(
         "%s current-regime R%d pool capped at %d values",
         tag, as.integer(rid), as.integer(maxOriginPoolSize)))
@@ -1126,6 +1140,36 @@
 `%||%` <- function(a, b) if (is.null(a) || (length(a) == 1 && is.na(a))) b else a
 
 
+# Deterministic 31-bit seed from a string (polynomial rolling hash over the
+# UTF-8 code points). Unlike a plain sum of code points, permutations of the
+# same characters (e.g. "12|34" vs "21|43") map to different seeds.
+.seedFromString <- function(s) {
+  h <- 0
+  for (cp in utf8ToInt(enc2utf8(as.character(s)))) {
+    h <- (h * 31 + cp) %% 2147483647
+  }
+  as.integer(h)
+}
+
+
+# Evaluate `expr` with a fixed RNG seed, then restore the caller's RNG state
+# (or its absence) so drift sampling never perturbs the user's session.
+.withSeed <- function(seed, expr) {
+  env <- globalenv()
+  hadSeed <- exists(".Random.seed", envir = env, inherits = FALSE)
+  if (hadSeed) oldSeed <- get(".Random.seed", envir = env, inherits = FALSE)
+  on.exit({
+    if (hadSeed) {
+      assign(".Random.seed", oldSeed, envir = env)
+    } else if (exists(".Random.seed", envir = env, inherits = FALSE)) {
+      rm(".Random.seed", envir = env)
+    }
+  }, add = TRUE)
+  set.seed(seed)
+  expr
+}
+
+
 # Timezone-safe YYYY-MM extraction: preserves whichever TZ the source column
 # carries (or UTC if none), avoiding silent day/month shifts when the caller's
 # system TZ differs from the CDM's stored TZ. as.Date() on POSIXct would use
@@ -1437,8 +1481,9 @@
 #' `stable` (short-circuit) > `bimodal_change` > `seasonal` >
 #' `transient_anomalies` > `scale_shift` > `tail_shift` > `location_shift` >
 #' `monotonic_trend` > `step_change` > `gradual_drift` (fallback).
-#' Distributional patterns win over temporal ones because they specify the
-#' shape of the shift, which drives visualization choice in the dashboard.
+#' Shape labels (scale/tail/location) take precedence over the generic
+#' `monotonic_trend` and `step_change` labels because they specify the kind of
+#' shift, which drives visualization choice in the dashboard.
 #'
 #' @param f  Named list of numeric features from `.driftForGroup()` —
 #'           max_psi_origin, max_psi_current, driftPsiThreshold, n_regimes,

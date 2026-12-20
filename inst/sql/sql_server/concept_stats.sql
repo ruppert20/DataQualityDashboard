@@ -6,11 +6,10 @@ cdmDatabaseSchema = @cdmDatabaseSchema
 cdmTableName = @cdmTableName
 cdmFieldName = @cdmFieldName
 conceptId = @conceptId
-datetimeColumn = @datetimeColumn
-dateColumn = @dateColumn
-endDateColumn = @endDateColumn (optional)
+dateColumn = @dateColumn, datetimeColumn = @datetimeColumn
 cohortFilterType = @cohortFilterType (PersonOnly, PersonDate, PersonDateTime)
-cohortHasDatetime = @cohortHasDatetime (TRUE if cohort table has datetime columns)
+recordStartColumn = @recordStartColumn, recordEndColumn = @recordEndColumn (optional)
+cohortStartColumn = @cohortStartColumn, cohortEndColumn = @cohortEndColumn
 {@cohort}?{
 cohortDefinitionId = @cohortDefinitionId
 cohortDatabaseSchema = @cohortDatabaseSchema
@@ -24,6 +23,8 @@ XXXQUERYNAME___@conceptNameXXX
 SELECT
 	m.person_id,
 	m.visit_occurrence_id,
+	m.@dateColumn as measurement_date,
+	-- As stored: NULL when the record has no datetime (tables without a datetime column repeat the date)
 	m.@datetimeColumn as measurement_datetime,
 	m.@cdmFieldName as measurement_concept_id
 
@@ -35,33 +36,16 @@ FROM @cdmDatabaseSchema.@cdmTableName m
 	}
 WHERE
 	m.@cdmFieldName IN (@conceptId)
-	-- PersonDate filter: use date columns, intersection logic (COALESCE handles NULL end dates)
-	{@cohort & @cohortFilterType == 'PersonDate' & @endDateColumn != ''}?{
-		AND m.@dateColumn <= c.cohort_end_date
-		AND COALESCE(m.@endDateColumn, m.@dateColumn) >= c.cohort_start_date
+	-- Cohort period filter. runCheck.R picks datetime columns (record and cohort) in PersonDateTime mode
+	-- when the cohort table has datetimes, and date columns otherwise.
+	{@cohort & @cohortFilterType != 'PersonOnly' & @recordEndColumn != ''}?{
+		AND m.@recordStartColumn <= c.@cohortEndColumn
+		AND COALESCE(m.@recordEndColumn, m.@recordStartColumn) >= c.@cohortStartColumn
 	}
-	{@cohort & @cohortFilterType == 'PersonDate' & @endDateColumn == ''}?{
-		AND m.@dateColumn >= c.cohort_start_date
-		AND m.@dateColumn <= c.cohort_end_date
-	}
-	-- PersonDateTime filter with cohort datetime columns available
-	{@cohort & @cohortFilterType == 'PersonDateTime' & @cohortHasDatetime & @endDateColumn != ''}?{
-		AND m.@datetimeColumn <= c.cohort_end_datetime
-		AND COALESCE(m.@endDateColumn, m.@dateColumn) >= c.cohort_start_datetime
-	}
-	{@cohort & @cohortFilterType == 'PersonDateTime' & @cohortHasDatetime & @endDateColumn == ''}?{
-		AND m.@datetimeColumn >= c.cohort_start_datetime
-		AND m.@datetimeColumn <= c.cohort_end_datetime
-	}
-	-- PersonDateTime filter fallback to date columns (cast datetime to date)
-	{@cohort & @cohortFilterType == 'PersonDateTime' & !@cohortHasDatetime & @endDateColumn != ''}?{
-		AND CAST(m.@datetimeColumn AS DATE) <= c.cohort_end_date
-		AND COALESCE(m.@endDateColumn, CAST(m.@datetimeColumn AS DATE)) >= c.cohort_start_date
-	}
-	{@cohort & @cohortFilterType == 'PersonDateTime' & !@cohortHasDatetime & @endDateColumn == ''}?{
-		AND CAST(m.@datetimeColumn AS DATE) >= c.cohort_start_date
-		AND CAST(m.@datetimeColumn AS DATE) <= c.cohort_end_date
+	{@cohort & @cohortFilterType != 'PersonOnly' & @recordEndColumn == ''}?{
+		AND m.@recordStartColumn >= c.@cohortStartColumn
+		AND m.@recordStartColumn <= c.@cohortEndColumn
 	}
 	{@additionalSQLFilters != '' & @additionalSQLFilters != 'NA'}?{
-		AND m.@additionalSQLFilters
+		AND (m.@additionalSQLFilters)
 	}

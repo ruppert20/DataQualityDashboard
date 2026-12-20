@@ -44,8 +44,11 @@
 #' @param cohortFilterType          How to filter records by cohort dates. Options are:
 #'                                  - "PersonOnly": Filter only by person_id (no date filtering)
 #'                                  - "PersonDate": Filter by person_id AND date columns within cohort period
-#'                                  - "PersonDateTime": Filter by person_id AND datetime columns within cohort period
-#'                                  Default is "PersonOnly".
+#'                                  - "PersonDateTime": Filter by person_id AND record start/end datetimes against cohort_start_datetime / cohort_end_datetime;
+#'                                    records with a NULL start datetime are excluded. Falls back to the "PersonDate" comparison, with a warning, when the CDM table has no datetime columns or the
+#'                                    cohort table's cohort_start_datetime / cohort_end_datetime are missing or not populated for every row of the cohort. With sqlOnly = TRUE the database is not
+#'                                    inspected and datetime comparisons are generated as requested.
+#'                                  Default is "PersonOnly". Applies to the concept-level checks; see the DqdForCohorts vignette.
 #' @param tablesToExclude           (OPTIONAL) Choose which CDM tables to exclude from the execution.
 #' @param cdmVersion                The CDM version to target for the data source. Options are "5.2", "5.3", or "5.4". By default, "5.3" is used.
 #' @param tableCheckThresholdLoc    The location of the threshold file for evaluating the table checks. If not specified the default thresholds will be applied.
@@ -55,7 +58,7 @@
 #' @param minRegimeMonths           Minimum months required for a regime, enforced natively by changepoint.np during segmentation (minseglen). Default is 3.
 #' @param maxOriginPoolSize         Maximum number of values kept in the origin reference pool used by each per-month Wasserstein/PSI/JSD comparison. When the first regime holds more values than this, a single reproducibly-seeded random subsample without replacement is drawn once per (concept, unit) group and used as the reference for every subsequent monthly comparison in that group. Wasserstein-1 in one dimension converges quickly enough that the subsample is within a few percent of the full-pool value for typical measurement distributions; capping proportionally reduces the per-month O(m + n) cost. Pass `Inf` to disable capping. Default is 500000.
 #' @param resume                    Boolean controlling whether numeric-check Andromeda cache files are reused when present. TRUE (default) reuses cached raw pulls to save warehouse time on re-runs. Set FALSE to force fresh SQL execution.
-#' @param driftMemoryBudgetMB       Memory budget (in MB) for the drift computation, used to decide when to subsample months for concepts too large to fit in RAM. Accepts `"auto"` (default, detects free system memory and reserves 25% divided by `numThreads`), a numeric MB value (divided by `numThreads` for per-worker share), or `Inf` to disable subsampling. When subsampling occurs, per-concept summary rows record `subsampled_any`, `pct_obs_used`, `subsample_cap_per_month`, and per-month rows record both `n_obs` (original) and `n_obs_used`.
+#' @param driftMemoryBudgetMB       Memory budget (in MB) that bounds the size of the per-month value lists built by the drift computation; months of very high-volume concepts are randomly subsampled to fit. The raw query result is already held in R memory when drift runs, so this limits drift's additional working set, not the total. Accepts `Inf` (default; no subsampling, so results do not depend on the machine), a numeric MB value (divided by `numThreads` for per-worker share), or `"auto"` (uses 25% of the free system memory detected at start-up, divided by `numThreads`; results then depend on the memory available at run time). Subsamples are seeded per (concept, unit, month), so a given budget gives reproducible results. When subsampling occurs, per-concept summary rows record `subsampled_any`, `pct_obs_used`, `n_months_subsampled`, `subsample_cap_big_months`, and per-month rows record both `n_obs` (original) and `n_obs_used`.
 #' @param driftLogLevel             Verbosity of drift-computation log output. `"quiet"` emits only the per-concept summary line + abort reasons + errors (roughly 1 line per concept, plus 2 for the whole run). `"normal"` (default) also emits phase-level progress inside each concept (~10 lines per concept, matches pre-2.9.1 behavior). `"verbose"` reserved for future per-call diagnostics.
 #'
 #' @return A list object of results
@@ -103,7 +106,7 @@ executeDqChecks <- function(connectionDetails,
                             minRegimeMonths = 3,
                             maxOriginPoolSize = 500000,
                             resume = TRUE,
-                            driftMemoryBudgetMB = "auto",
+                            driftMemoryBudgetMB = Inf,
                             driftLogLevel = "normal") {
   # Suppress readr's cli-formatted "Column specification" ANSI garbage from
   # the DQD log. readr::read_csv emits it via {cli} on every CSV read, and
@@ -261,25 +264,16 @@ executeDqChecks <- function(connectionDetails,
     }
     metadata$dqdVersion <- as.character(packageVersion("DataQualityDashboard"))
 
-    # Detect if cohort table has datetime columns (for PersonDateTime filtering)
+    # Decide whether PersonDateTime can compare datetimes: the cohort table
+    # must have populated cohort_start_datetime / cohort_end_datetime columns.
     cohortHasDatetime <- FALSE
     if (length(cohortDefinitionId) > 0 && cohortFilterType == "PersonDateTime") {
-      cohortCols <- tryCatch({
-        DatabaseConnector::dbListFields(
-          conn = connection,
-          name = cohortTableName,
-          databaseSchema = cohortDatabaseSchema
-        )
-      }, error = function(e) {
-        ParallelLogger::logWarn(sprintf("Could not get cohort table columns: %s", e$message))
-        character(0)
-      })
-      cohortHasDatetime <- all(c("cohort_start_datetime", "cohort_end_datetime") %in% tolower(cohortCols))
-      if (cohortHasDatetime) {
-        ParallelLogger::logInfo("Detected cohort_start_datetime and cohort_end_datetime columns in cohort table")
-      } else {
-        ParallelLogger::logInfo("Cohort table uses date columns (cohort_start_date, cohort_end_date)")
-      }
+      cohortHasDatetime <- .detectCohortDatetime(
+        connection = connection,
+        cohortDatabaseSchema = cohortDatabaseSchema,
+        cohortTableName = cohortTableName,
+        cohortDefinitionId = cohortDefinitionId
+      )
     }
 
     DatabaseConnector::disconnect(connection)
@@ -288,8 +282,16 @@ executeDqChecks <- function(connectionDetails,
       dqdVersion = as.character(packageVersion("DataQualityDashboard")),
       cdmSourceName = cdmSourceName
     )
-    # In sqlOnly mode, assume cohort table has datetime columns if PersonDateTime is used
+    # sqlOnly mode cannot inspect the database: trust the requested mode.
+    # PersonDateTime then requires populated cohort_start_datetime /
+    # cohort_end_datetime columns when the generated SQL is run.
     cohortHasDatetime <- (cohortFilterType == "PersonDateTime")
+    if (cohortHasDatetime && length(cohortDefinitionId) > 0) {
+      ParallelLogger::logInfo(paste(
+        "sqlOnly with cohortFilterType = 'PersonDateTime': the generated SQL compares record",
+        "datetimes with cohort_start_datetime / cohort_end_datetime (not verified against the database)."
+      ))
+    }
   }
 
   # Setup output folder ------------------------------------------------------------------------------------------------------------
@@ -363,9 +365,9 @@ executeDqChecks <- function(connectionDetails,
   if (length(tablesToExclude) > 0) {
     tablesToExclude <- toupper(tablesToExclude)
     ParallelLogger::logInfo(sprintf("CDM Tables skipped: %s", paste(tablesToExclude, collapse = ", ")))
-    tableChecks <- tableChecks[!tableChecks$cdmTableName %in% tablesToExclude, ]
-    fieldChecks <- fieldChecks[!fieldChecks$cdmTableName %in% tablesToExclude, ]
-    conceptChecks <- conceptChecks[!conceptChecks$cdmTableName %in% tablesToExclude, ]
+    tableChecks <- tableChecks[!toupper(tableChecks$cdmTableName) %in% tablesToExclude, ]
+    fieldChecks <- fieldChecks[!toupper(fieldChecks$cdmTableName) %in% tablesToExclude, ]
+    conceptChecks <- conceptChecks[!toupper(conceptChecks$cdmTableName) %in% tablesToExclude, ]
   }
 
   ## remove offset from being checked as it is a reserved word in some databases
@@ -499,7 +501,7 @@ executeDqChecks <- function(connectionDetails,
     .writeResultsToJson(allResults, outputFolder, outputFile)
 
     # Aggregate stats CSV files
-    .aggregateStatsCsvFiles(outputFolder)
+    .aggregateStatsCsvFiles(outputFolder, since = startTime)
 
     ParallelLogger::logInfo("Execution Complete")
   } else {
@@ -556,86 +558,62 @@ executeDqChecks <- function(connectionDetails,
 
 #' Internal function to aggregate stats CSV files
 #'
-#' Combines individual *_stats.csv and *_value_as_concept_stats.csv files
-#' into aggregated files for easier analysis.
+#' Combines the per-check stats CSVs written during this run into one file per
+#' output type. Per-check files are named
+#' `<conceptName>_<cdmTable>_<checkName>_<suffix>.csv` (see `.processCheck`),
+#' so each file is assigned by its check name and suffix rather than by
+#' inspecting its contents:
+#'   * `*_numericStats_stats.csv`                  -> `aggregated_stats.csv`
+#'   * `*_numericStats_value_as_concept_stats.csv` -> `aggregated_value_as_concept_stats.csv`
+#'   * `*_conceptStats_stats.csv`                  -> `aggregated_concept_stats.csv`
+#'
+#' Only files modified at or after `since` are included, so outputs left in the
+#' folder by earlier runs (for example with a different cohort) are ignored.
 #'
 #' @param outputFolder The folder containing the individual stats CSV files
+#' @param since        A POSIXct time; only files modified at or after this
+#'                     time are aggregated. NULL includes every matching file.
 #'
 #' @keywords internal
 #'
-.aggregateStatsCsvFiles <- function(outputFolder) {
-  # Find all *_stats.csv files (excluding time stats and previously aggregated files)
-  statsFiles <- list.files(
-    outputFolder,
-    pattern = "_stats\\.csv$",
-    full.names = TRUE
+.aggregateStatsCsvFiles <- function(outputFolder, since = NULL) {
+  targets <- list(
+    list(pattern = "_numericStats_stats\\.csv$",
+         output = "aggregated_stats.csv"),
+    list(pattern = "_numericStats_value_as_concept_stats\\.csv$",
+         output = "aggregated_value_as_concept_stats.csv"),
+    list(pattern = "_conceptStats_stats\\.csv$",
+         output = "aggregated_concept_stats.csv")
   )
-  # Exclude time_stats files and aggregated output files
-  statsFiles <- statsFiles[!grepl("_time_stats\\.csv$", statsFiles)]
-  statsFiles <- statsFiles[!grepl("^aggregated_", basename(statsFiles))]
 
-  # Separate value_as_concept_stats files from other stats files
-  vacStatsFiles <- statsFiles[grepl("_value_as_concept_stats\\.csv$", statsFiles)]
-  statsFiles <- statsFiles[!grepl("_value_as_concept_stats\\.csv$", statsFiles)]
+  for (target in targets) {
+    files <- list.files(outputFolder, pattern = target$pattern, full.names = TRUE)
+    files <- files[!grepl("^aggregated_", basename(files))]
+    if (!is.null(since) && length(files) > 0) {
+      # Truncate to whole seconds: some file systems store mtime at 1 s resolution
+      cutoff <- as.POSIXct(floor(as.numeric(since)), origin = "1970-01-01")
+      files <- files[file.info(files)$mtime >= cutoff]
+    }
+    if (length(files) == 0) next
 
-  # Lists for classifying files
-  numericStatsList <- list()
-  conceptStatsList <- list()
-
-  # Process regular stats files - classify by checking if mean/median have non-NA values
-  if (length(statsFiles) > 0) {
-    ParallelLogger::logInfo(sprintf("Processing %d stats CSV files", length(statsFiles)))
-
-    for (f in statsFiles) {
+    ParallelLogger::logInfo(sprintf("Aggregating %d files into %s", length(files), target$output))
+    dfs <- lapply(files, function(f) {
       tryCatch({
-        df <- read.csv(f, stringsAsFactors = FALSE)
+        df <- utils::read.csv(f, stringsAsFactors = FALSE)
+        # Concept ids and the synthetic "<bucket>_overall" labels share a column
+        df$measurement_concept_id <- as.character(df$measurement_concept_id)
         df$source_file <- basename(f)
-
-        # Check if mean and median columns exist and have any non-NA values
-        hasNumericData <- FALSE
-        if ("mean" %in% names(df) && "median" %in% names(df)) {
-          hasNumericData <- any(!is.na(df$mean)) || any(!is.na(df$median))
-        }
-
-        if (hasNumericData) {
-          numericStatsList[[length(numericStatsList) + 1]] <- df
-        } else {
-          conceptStatsList[[length(conceptStatsList) + 1]] <- df
-        }
+        df
       }, error = function(e) {
         ParallelLogger::logWarn(sprintf("Could not read %s: %s", f, e$message))
+        NULL
       })
-    }
-  }
+    })
+    dfs <- Filter(Negate(is.null), dfs)
+    if (length(dfs) == 0) next
 
-  # Process value_as_concept_stats files - add to concept stats list
-  if (length(vacStatsFiles) > 0) {
-    ParallelLogger::logInfo(sprintf("Processing %d value_as_concept_stats CSV files", length(vacStatsFiles)))
-
-    for (f in vacStatsFiles) {
-      tryCatch({
-        df <- read.csv(f, stringsAsFactors = FALSE)
-        df$source_file <- basename(f)
-        conceptStatsList[[length(conceptStatsList) + 1]] <- df
-      }, error = function(e) {
-        ParallelLogger::logWarn(sprintf("Could not read %s: %s", f, e$message))
-      })
-    }
-  }
-
-  # Write numeric stats if any
-  if (length(numericStatsList) > 0) {
-    aggregatedStats <- dplyr::bind_rows(numericStatsList)
-    aggregatedPath <- file.path(outputFolder, "aggregated_stats.csv")
-    write.csv(aggregatedStats, aggregatedPath, row.names = FALSE)
-    ParallelLogger::logInfo(sprintf("Wrote %d numeric stats files to %s", length(numericStatsList), aggregatedPath))
-  }
-
-  # Write concept stats (includes both concept-only stats and value_as_concept_stats)
-  if (length(conceptStatsList) > 0) {
-    aggregatedConceptStats <- dplyr::bind_rows(conceptStatsList)
-    aggregatedConceptPath <- file.path(outputFolder, "aggregated_value_as_concept_stats.csv")
-    write.csv(aggregatedConceptStats, aggregatedConceptPath, row.names = FALSE)
-    ParallelLogger::logInfo(sprintf("Wrote %d concept stats files to %s", length(conceptStatsList), aggregatedConceptPath))
+    aggregatedPath <- file.path(outputFolder, target$output)
+    utils::write.csv(dplyr::bind_rows(dfs), aggregatedPath, row.names = FALSE)
+    ParallelLogger::logInfo(sprintf("Wrote %s", aggregatedPath))
   }
 }

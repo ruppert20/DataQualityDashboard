@@ -77,6 +77,16 @@
                       driftLogLevel) {
   ParallelLogger::logInfo(sprintf("Processing check description: %s", checkDescription$checkName))
 
+  # The stats checks return raw rows that are summarized in R, so they have no
+  # violation counts to insert into the results table.
+  if (sqlOnly && sqlOnlyIncrementalInsert &&
+      checkDescription$sqlFile %in% c("numeric_stats.sql", "concept_stats.sql")) {
+    ParallelLogger::logInfo(sprintf(
+      "Skipping %s: it is not supported with sqlOnlyIncrementalInsert (its results are computed in R, not in SQL)",
+      checkDescription$checkName))
+    return(NULL)
+  }
+
   filterExpression <- sprintf(
     "%sChecks %%>%% dplyr::filter(%s)",
     tolower(checkDescription$checkLevel),

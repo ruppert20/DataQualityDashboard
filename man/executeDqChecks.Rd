@@ -95,7 +95,7 @@ with the fields cohort_definition_id and subject_id.}
   records with a NULL start datetime are excluded. Falls back to the "PersonDate" comparison, with a warning, when the CDM table has no datetime columns or the
   cohort table's cohort_start_datetime / cohort_end_datetime are missing or not populated for every row of the cohort. With sqlOnly = TRUE the database is not
   inspected and datetime comparisons are generated as requested.
-Default is "PersonOnly". Applies to the concept-level checks; see the DqdForCohorts vignette.}
+Default is "PersonOnly". Date filtering applies only to the concept-level plausibleUnitConceptIds, plausibleValueLow, plausibleValueHigh, numericStats and conceptStats checks; all other checks restrict to cohort persons only (as with "PersonOnly"). See the DqdForCohorts vignette.}
 
 \item{tablesToExclude}{(OPTIONAL) Choose which CDM tables to exclude from the execution.}
 
@@ -111,13 +111,13 @@ Default is "PersonOnly". Applies to the concept-level checks; see the DqdForCoho
 
 \item{minRegimeMonths}{Minimum months required for a regime, enforced natively by changepoint.np during segmentation (minseglen). Default is 3.}
 
-\item{maxOriginPoolSize}{Maximum number of values kept in the origin reference pool used by each per-month Wasserstein/PSI/JSD comparison. When the first regime holds more values than this, a single reproducibly-seeded random subsample without replacement is drawn once per (concept, unit) group and used as the reference for every subsequent monthly comparison in that group. Wasserstein-1 in one dimension converges quickly enough that the subsample is within a few percent of the full-pool value for typical measurement distributions; capping proportionally reduces the per-month O(m + n) cost. Pass `Inf` to disable capping. Default is 500000.}
+\item{maxOriginPoolSize}{Maximum number of values kept in each reference pool of the drift analysis: the origin (first-regime) pool and each current-regime pool. A larger pool is replaced by a reproducibly-seeded random subsample without replacement, drawn once per (concept, unit, pool) and used for every monthly comparison against that pool. Must be at least 1000; pass `Inf` to disable capping. Default is 500000.}
 
-\item{resume}{Boolean controlling whether numeric-check Andromeda cache files are reused when present. TRUE (default) reuses cached raw pulls to save warehouse time on re-runs. Set FALSE to force fresh SQL execution.}
+\item{resume}{Boolean controlling whether the Andromeda cache files of the numericStats and conceptStats checks are reused when present. TRUE (default) loads a check's cached query result instead of re-running its SQL. The cache is keyed only by file name, so delete the `.andromeda` files (or set FALSE) after changing the SQL, concept set, cohort, cohortFilterType or additionalSQLFilters.}
 
 \item{driftMemoryBudgetMB}{Memory budget (in MB) that bounds the size of the per-month value lists built by the drift computation; months of very high-volume concepts are randomly subsampled to fit. The raw query result is already held in R memory when drift runs, so this limits drift's additional working set, not the total. Accepts `Inf` (default; no subsampling, so results do not depend on the machine), a numeric MB value (divided by `numThreads` for per-worker share), or `"auto"` (uses 25% of the free system memory detected at start-up, divided by `numThreads`; results then depend on the memory available at run time). Subsamples are seeded per (concept, unit, month), so a given budget gives reproducible results. When subsampling occurs, per-concept summary rows record `subsampled_any`, `pct_obs_used`, `n_months_subsampled`, `subsample_cap_big_months`, and per-month rows record both `n_obs` (original) and `n_obs_used`.}
 
-\item{driftLogLevel}{Verbosity of drift-computation log output. `"quiet"` emits only the per-concept summary line + abort reasons + errors (roughly 1 line per concept, plus 2 for the whole run). `"normal"` (default) also emits phase-level progress inside each concept (~10 lines per concept, matches pre-2.9.1 behavior). `"verbose"` reserved for future per-call diagnostics.}
+\item{driftLogLevel}{Verbosity of drift-computation log output. `"quiet"` emits only the per-concept summary line + abort reasons + errors (roughly 1 line per concept, plus 2 for the whole run). `"normal"` (default) also emits phase-level progress inside each concept (~10 lines per concept). `"verbose"` reserved for future per-call diagnostics.}
 }
 \value{
 A list object of results

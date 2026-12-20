@@ -53,7 +53,7 @@ For example, if you have a cohort number 123 and the cohort is in the *results* 
 
 # Cohort Date Filtering with `cohortFilterType`
 
-By default, cohort-based DQD runs filter CDM records by person only (i.e., any record belonging to a person in the cohort is included, regardless of dates). The `cohortFilterType` parameter allows you to also filter records by their overlap with the cohort period. There are three options:
+By default, cohort-based DQD runs filter CDM records by person only (i.e., any record belonging to a person in the cohort is included, regardless of dates). The `cohortFilterType` parameter allows you to also filter records by their overlap with the cohort period. Date filtering applies only to the concept-level `plausibleUnitConceptIds`, `plausibleValueLow`, `plausibleValueHigh`, `numericStats` and `conceptStats` checks (and to the person and visit denominators of the stats checks); all table- and field-level checks and the `plausibleGender` checks restrict records to cohort persons only, whatever the setting. There are three options:
 
 - **`"PersonOnly"`** (default): Filter only by `person_id`. All records for persons in the cohort are included regardless of dates.
 - **`"PersonDate"`**: Filter by `person_id` AND require that the record's date columns overlap with the cohort period (`cohort_start_date` to `cohort_end_date`). For tables with both start and end date columns (e.g., `drug_exposure_start_date` / `drug_exposure_end_date`), interval intersection logic is used so that partially overlapping records are included.
@@ -95,10 +95,10 @@ DataQualityDashboard::executeDqChecks(connectionDetails = connectionDetails,
 
 When running concept-level checks (`conceptStats`, `numericStats`), the DQD can produce detailed statistics for measurement concepts. These checks:
 
-- Pull the raw rows for the concept set (filtered by cohort and `additionalSQLFilters`) into an **Andromeda** cache file (an on-disk DuckDB data store, Andromeda >= 1.0.0). The rows are then collected into R memory, where the summary statistics and drift metrics are computed, so aggregation work never runs on the CDM database. The monthly time stats are aggregated inside Andromeda.
+- Pull the raw rows for the concept set (filtered by cohort and `additionalSQLFilters`) into an **Andromeda** cache file (an on-disk DuckDB data store, Andromeda >= 1.0.0). The rows are then collected into R memory, where the summary statistics and drift metrics are computed, so the statistics are not computed on the CDM database (only the person and visit denominators are counted there). The monthly time stats are aggregated inside Andromeda.
 - Return both the record's date (`measurement_date`, from the table's required date column) and its datetime (`measurement_datetime`, as stored, NULL when absent). Monthly time stats, drift, and `min_date` / `max_date` use the date, so no row is dropped or given an assumed time of day. Which records are included is decided by `cohortFilterType` (above).
-- Compute summary statistics in R (mean, median, percentiles, standard deviation, etc.) grouped by concept and unit. Visit counts ignore records with a NULL `visit_occurrence_id`. `percent_patients` and `percent_visits` use the persons and visits in `VISIT_OCCURRENCE` (restricted to the cohort when one is given) as the denominator.
-- Save results to CSV files in the output folder. Each file is named `<conceptName>_<cdmTable>_<checkName>_<suffix>.csv`, for example `IC3_gcs_score_measurement_numericStats_stats.csv`. The check name keeps `numericStats` and `conceptStats` outputs for the same concept set apart.
+- Compute summary statistics in R (mean, median, percentiles, standard deviation, etc.) grouped by concept and unit. Visit counts ignore records with a NULL `visit_occurrence_id`. `percent_patients` and `percent_visits` use as denominator the persons and visits in `VISIT_OCCURRENCE`, restricted to the cohort when one is given and, for `PersonDate` / `PersonDateTime`, to visits overlapping the cohort period, compared in the same date or datetime mode as the check's own records. The numerator counts every person with a matching record, including records without a visit, so **`percent_patients` can exceed 100%** (for example when some persons have measurements but no visit in `VISIT_OCCURRENCE`).
+- Save results to CSV files in the output folder. Each file is named `<conceptName>_<cdmTable>_<checkName>[_unit<unitConceptId>]_<suffix>.csv`, for example `IC3_gcs_score_measurement_numericStats_stats.csv`. In the name, `conceptName` is normalized (every run of characters other than letters, digits and `_` becomes `_`, so `Heart rate` becomes `Heart_rate`) and `cdmTable` is lower-cased. The check name keeps `numericStats` and `conceptStats` outputs for the same concept set apart, and `_unit<id>` is added when the row filters on a unit. If two selected rows would still produce the same name, `executeDqChecks()` stops before running any query and lists them; give them distinct `conceptName`s.
     - `*_stats.csv` — static per-concept summary. For `numericStats` (`VALUE_AS_NUMBER_CHECK`) grouped by `(measurement_concept_id, unit_concept_id)` with the full distributional stats (min, percentile_5/25/75/95, median, mean, mode, max, standard_deviation, median_absolute_deviation). For `conceptStats` (`CONCEPT_CENSUS_CHECK`) grouped by `measurement_concept_id` with counts only. Both include an `<conceptName>_<cdmTable>_overall` roll-up row (per unit for `numericStats`).
     - `*_value_as_concept_stats.csv` — for `numericStats` only; counts grouped by `(measurement_concept_id, value_as_concept_id)`.
     - `*_numeric_time_stats.csv` — for `numericStats` only; monthly stats grouped by `(measurement_concept_id, unit_concept_id, year, month)` with `num_meas`, `min`, `mean`, `max`, `standard_deviation`, plus an "overall" roll-up per `(unit_concept_id, year, month)`. Aggregated inside Andromeda; `standard_deviation` is computed from sums and sums of squares.
@@ -113,12 +113,25 @@ When running concept-level checks (`conceptStats`, `numericStats`), the DQD can 
 
 These checks always report as passed in the DQD results (`numViolatedRows = 0`); their output is the CSV files above.
 
+## Units
+
+`unitConceptId` has a different meaning for the two kinds of concept-level check:
+
+- **`numericStats`**: a unit filter. With a `unitConceptId`, only records with that unit are pulled. With no `unitConceptId` (empty, `NA` or `-1`), records with **any** unit, including none, are pulled, and the statistics are reported separately for each `unit_concept_id`.
+- **`plausibleValueLow` / `plausibleValueHigh`**: the unit the bounds are expressed in. With a `unitConceptId`, only records with that unit are checked. With no `unitConceptId` (empty, `NA` or `-1`), only records **without a unit** (`unit_concept_id` NULL or 0) are checked, as for scores such as GCS or ASA. Records in other units are not checked against bounds meant for a unitless measure.
+
+To check value bounds for a measure recorded in several units, add one row per unit.
+
+## sqlOnly mode
+
+With `sqlOnly = TRUE`, the `numericStats` and `conceptStats` SQL is written to `numericStats.sql` / `conceptStats.sql` as the raw-row queries only: the statistics, drift metrics and CSV files are computed in R and are not produced, and the person/visit denominator query is not written. With `sqlOnlyIncrementalInsert = TRUE`, these two checks are skipped (with a log message) because they have no violation counts to insert into the results table.
+
 ## Resuming from the Andromeda cache
 
-Andromeda files (`<conceptName>_<cdmTable>_<checkName>.andromeda`) are saved to the output folder. With `resume = TRUE` (the default argument of `executeDqChecks()`), a check whose cache file already exists loads it instead of re-running its query. The cache is keyed only by file name: if you change the SQL, the concept set, the cohort or `cohortFilterType`, or `additionalSQLFilters`, delete the corresponding `.andromeda` files or run with `resume = FALSE`, otherwise the stale rows are reused.
+Andromeda files (`<conceptName>_<cdmTable>_<checkName>[_unit<id>].andromeda`, named as above) are saved to the output folder. With `resume = TRUE` (the default argument of `executeDqChecks()`), a check whose cache file already exists loads it instead of re-running its query. The cache is keyed only by file name: if you change the SQL, the concept set, the cohort or `cohortFilterType`, or `additionalSQLFilters`, delete the corresponding `.andromeda` files or run with `resume = FALSE`, otherwise the stale rows are reused.
 
 # Additional SQL Filters
 
-Concept-level checks support an `additionalSQLFilters` column in the concept-level threshold CSV files (`inst/csv/OMOP_CDMv{version}_Concept_Level.csv`). This allows per-concept SQL filter conditions to be injected into the WHERE clause. For example, drug exposure checks may include a filter like `route_concept_id IN (4112421, 4171047, ...)` to restrict analysis to specific administration routes. These filters are applied consistently across all concept-level SQL templates, including the Andromeda-based stats checks.
+Concept-level checks support an `additionalSQLFilters` column in the concept-level threshold CSV files (`inst/csv/OMOP_CDMv{version}_Concept_Level.csv`). This allows per-concept SQL filter conditions to be injected into the WHERE clause. For example, drug exposure checks may include a filter like `route_concept_id IN (4112421, 4171047, ...)` to restrict analysis to specific administration routes. The filters are applied by the `plausibleUnitConceptIds`, `plausibleValueLow`, `plausibleValueHigh`, `numericStats` and `conceptStats` checks; the `plausibleGender` checks and all table- and field-level checks ignore them.
 
 The filter is inserted as `AND (m.<filter>)`, where `m` is the alias of the CDM table, so `OR` conditions cannot escape the concept restriction. Only the first column name receives the `m.` prefix; any other columns in the filter must be unambiguous (they must not share a name with a cohort table column).

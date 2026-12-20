@@ -39,8 +39,10 @@
 #'     use), or Wasserstein-1 distance to the origin baseline above a
 #'     data-driven threshold defined as `wassersteinAnomalyMultiplier` times
 #'     the maximum Wasserstein observed within the origin baseline itself.
-#'     Extreme-month and regime-start months are excluded from the anomaly
-#'     set so each month carries at most one flag.
+#'     Extreme-month and regime-start months are never flagged as
+#'     anomalies. A month can still be both a regime start and an extreme
+#'     month, because the Hampel filter and the segmentation run
+#'     independently.
 #'
 #' Per (concept, unit) group, emits three CSVs alongside the existing
 #' `_stats.csv` outputs:
@@ -174,7 +176,12 @@
   df <- qData %>%
     dplyr::filter(is.finite(.data$value_as_number),
                   !is.na(.data$measurement_date)) %>%
-    dplyr::mutate(year_month = .toYearMonth(.data$measurement_date))
+    dplyr::mutate(
+      year_month = .toYearMonth(.data$measurement_date),
+      # plain-integer id strings: no scientific notation in keys or outputs
+      measurement_concept_id = .idToChar(.data$measurement_concept_id),
+      unit_concept_id = .idToChar(.data$unit_concept_id)
+    )
   logn(sprintf(
     "[drift] filter+year_month done in %.1fs: %d rows survived (%.1f%%)",
     as.numeric(difftime(Sys.time(), t_filter, units = "secs")),
@@ -740,9 +747,9 @@
   # self-calibrating; for a bucket in which within-baseline Wasserstein is
   # typically ~40, an anomaly month must exceed ~120 at multiplier 3.
   #
-  # Extreme-month rows (Hampel-flagged) are excluded from `is_anomaly` so
-  # each month carries at most one of the three flag categories
-  # (`is_regime_start`, `is_extreme_month`, `is_anomaly`).
+  # Extreme-month (Hampel-flagged) and regime-start rows are excluded from
+  # `is_anomaly`. `is_regime_start` and `is_extreme_month` are set
+  # independently and can both be TRUE for the same month.
   w_baseline <- monthly$wasserstein_origin[
     monthly$year_month %in% origin_months]
   w_baseline_max <- suppressWarnings(max(w_baseline, na.rm = TRUE))

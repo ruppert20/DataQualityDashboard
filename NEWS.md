@@ -15,6 +15,14 @@ Concept-level statistics checks
   (`conceptStats`). At the end of a run, the files written during that run
   are combined into `aggregated_stats.csv`,
   `aggregated_value_as_concept_stats.csv` and `aggregated_concept_stats.csv`.
+  `conceptName` is normalized for file names, `_unit<id>` is added when a
+  row filters on a unit, and the run stops up front if two rows would share
+  output files. Concept ids are written as plain integers.
+- `percent_patients` / `percent_visits` use the persons and visits in
+  `VISIT_OCCURRENCE` (within the cohort period, in the check's date or
+  datetime mode) as denominator and can exceed 100%.
+- In `sqlOnly` mode only the raw-row queries of these checks are written;
+  with `sqlOnlyIncrementalInsert` they are skipped.
 - Monthly statistics, drift and `min_date` / `max_date` use the record's date
   column; the datetime is returned as stored. Visit counts ignore NULL
   `visit_occurrence_id`.
@@ -36,11 +44,15 @@ Cohorts and filters
   `cohort_start_datetime` / `cohort_end_datetime` are missing or not
   populated for every cohort row. In `sqlOnly` mode the requested mode is
   used as given. Date columns per table are configured in
-  `inst/csv/OMOP_CDMv*_Date_Columns.csv`.
+  `inst/csv/OMOP_CDMv*_Date_Columns.csv`. Date filtering applies to the
+  `plausibleUnitConceptIds`, `plausibleValueLow`, `plausibleValueHigh`,
+  `numericStats` and `conceptStats` checks; other checks restrict to cohort
+  persons only.
 - Table and field names are matched case-insensitively when assigning the Not
   Applicable status and when applying `tablesToExclude`.
 - New `additionalSQLFilters` column in the concept-level threshold CSVs; the
-  filter is added to the WHERE clause as `AND (m.<filter>)`.
+  filter is added to the WHERE clause as `AND (m.<filter>)` by the same five
+  checks.
 - `plausibleValueLow` / `plausibleValueHigh` accept a comma-separated list of
   concept ids. Rows without a unit check records whose `unit_concept_id` is
   NULL or 0.

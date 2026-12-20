@@ -134,8 +134,10 @@ Detection pipeline:
     use), or Wasserstein-1 distance to the origin baseline above a
     data-driven threshold defined as `wassersteinAnomalyMultiplier` times
     the maximum Wasserstein observed within the origin baseline itself.
-    Extreme-month and regime-start months are excluded from the anomaly
-    set so each month carries at most one flag.
+    Extreme-month and regime-start months are never flagged as
+    anomalies. A month can still be both a regime start and an extreme
+    month, because the Hampel filter and the segmentation run
+    independently.
 
 Per (concept, unit) group, emits three CSVs alongside the existing
 `_stats.csv` outputs:

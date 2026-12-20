@@ -30,6 +30,145 @@ calculate_mode <- function(x) {
   as.numeric(names(modes)[which.max(modes)])
 }
 
+#' Normalize a concept name for use in file names and output labels
+#'
+#' Runs of characters other than letters, digits and underscores (spaces,
+#' hyphens, slashes, ...) become a single underscore, and leading/trailing
+#' underscores are removed. A missing or empty name becomes "concept".
+#'
+#' @param x A concept name
+#'
+#' @return A character string safe for file names
+#'
+#' @keywords internal
+.normalizeName <- function(x) {
+  x <- trimws(as.character(x)[1])
+  if (length(x) == 0 || is.na(x) || x %in% c("", "NA")) {
+    return("concept")
+  }
+  x <- gsub("[^A-Za-z0-9_]+", "_", x)
+  x <- gsub("_+", "_", x)
+  x <- gsub("^_|_$", "", x)
+  if (x == "") "concept" else x
+}
+
+#' The unit a stats check filters on, or NA when it uses all units
+#'
+#' Mirrors numeric_stats.sql: an empty, NA or -1 unitConceptId applies no unit
+#' filter.
+#'
+#' @param unitConceptId The unitConceptId value of a check row
+#'
+#' @return The unit concept id as a character string, or NA
+#'
+#' @keywords internal
+.statsUnitFilter <- function(unitConceptId) {
+  u <- trimws(as.character(unitConceptId)[1])
+  if (length(u) == 0 || is.na(u) || u %in% c("", "NA", "-1")) {
+    return(NA_character_)
+  }
+  u
+}
+
+#' Label of a stats check's concept set: "<conceptName>_<cdmTable>"
+#'
+#' @param conceptName  The conceptName of the check row
+#' @param cdmTableName The cdmTableName of the check row
+#'
+#' @return The normalized label, used for the pooled "<label>_overall" rows
+#'
+#' @keywords internal
+.statsBucketName <- function(conceptName, cdmTableName) {
+  paste(.normalizeName(conceptName), tolower(trimws(as.character(cdmTableName)[1])), sep = "_")
+}
+
+#' File stem of a stats check's cache and CSV outputs
+#'
+#' "<conceptName>_<cdmTable>_<checkName>", plus "_unit<id>" when the row
+#' filters on a unit.
+#'
+#' @param conceptName   The conceptName of the check row
+#' @param cdmTableName  The cdmTableName of the check row
+#' @param checkName     The DQ check name (numericStats or conceptStats)
+#' @param unitConceptId The unitConceptId of the check row
+#'
+#' @return The file stem (without folder or extension)
+#'
+#' @keywords internal
+.statsFileStem <- function(conceptName, cdmTableName, checkName, unitConceptId = NA) {
+  stem <- paste(.statsBucketName(conceptName, cdmTableName), checkName, sep = "_")
+  unit <- .statsUnitFilter(unitConceptId)
+  if (!is.na(unit)) {
+    stem <- paste0(stem, "_unit", .normalizeName(unit))
+  }
+  stem
+}
+
+#' Stop if two stats-check rows would write to the same files
+#'
+#' numericStats / conceptStats rows are cached and written under
+#' `.statsFileStem()`. Two rows with the same (normalized) conceptName, table
+#' and unit filter would otherwise reuse each other's Andromeda cache and
+#' overwrite each other's CSVs, so they are reported before any query runs.
+#'
+#' @param checkDescriptionsDf The check descriptions selected for this run
+#' @param conceptChecks       The concept-level threshold rows
+#'
+#' @return Invisibly TRUE; stops with the colliding rows otherwise
+#'
+#' @keywords internal
+.checkStatsFileStems <- function(checkDescriptionsDf, conceptChecks) {
+  statsDescriptions <- checkDescriptionsDf[
+    checkDescriptionsDf$checkLevel == "CONCEPT" &
+      checkDescriptionsDf$sqlFile %in% c("numeric_stats.sql", "concept_stats.sql"), ,
+    drop = FALSE
+  ]
+  problems <- character(0)
+  for (i in seq_len(nrow(statsDescriptions))) {
+    desc <- statsDescriptions[i, ]
+    rows <- eval(parse(text = sprintf("conceptChecks %%>%% dplyr::filter(%s)", desc$evaluationFilter)))
+    if (nrow(rows) == 0) next
+    stems <- vapply(seq_len(nrow(rows)), function(j) {
+      .statsFileStem(rows$conceptName[j], rows$cdmTableName[j], desc$checkName, rows$unitConceptId[j])
+    }, character(1))
+    for (stem in unique(stems[duplicated(stems)])) {
+      hits <- which(stems == stem)
+      problems <- c(problems, sprintf(
+        "  %s: conceptName %s", stem,
+        paste(sprintf("'%s' (%s, unit %s)", rows$conceptName[hits], rows$cdmTableName[hits],
+                      ifelse(is.na(rows$unitConceptId[hits]), "none", rows$unitConceptId[hits])),
+              collapse = " / ")))
+    }
+  }
+  if (length(problems) > 0) {
+    stop(paste(c(
+      "These numericStats/conceptStats rows of the concept-level threshold file would write to the same output files.",
+      "Give each a distinct conceptName (names are compared after replacing characters other than letters, digits and _ with _):",
+      problems), collapse = "\n"))
+  }
+  invisible(TRUE)
+}
+
+#' Concept ids as plain-integer strings
+#'
+#' Converts id columns to character without scientific notation
+#' (as.character(2e9) gives "2e+09"); NA stays NA.
+#'
+#' @param x A numeric, integer or character vector of ids
+#'
+#' @return A character vector
+#'
+#' @keywords internal
+.idToChar <- function(x) {
+  if (is.character(x)) {
+    return(x)
+  }
+  out <- rep(NA_character_, length(x))
+  ok <- !is.na(x)
+  out[ok] <- sprintf("%.0f", as.numeric(x[ok]))
+  out
+}
+
 #' Flatten a possibly chained condition into a single-line message.
 #'
 #' rlang and dplyr wrap errors so that conditionMessage() returns only the
@@ -141,22 +280,14 @@ calculate_mode <- function(x) {
                                                     snakeCaseToCamelCase = TRUE
       )
 
-        # Extract the check_name from the sentinel `XXXQUERYNAME___<name>XXX`
-        # marker that runCheck.R renders into the SQL. Appended with the CDM
-        # table name so filenames disambiguate between checks that share a
-        # concept set across the MEASUREMENT and OBSERVATION domains.
-        query_name <- stringr::str_extract(sql, "XXXQUERYNAME___[A-Za-z0-9_]+XXX")
-        query_name <- stringr::str_replace(query_name, "^XXXQUERYNAME___", "")
-        query_name <- stringr::str_replace(query_name, "XXX$", "")
-        # check_name labels the pooled "<check_name>_overall" rows in the outputs
-        check_name <- paste(query_name,
-                            tolower(check["cdmTableName"]),
-                            sep = "_")
-        # File names also carry the DQ check name (numericStats / conceptStats)
-        # so two checks defined on the same concept set and table (for example
-        # IC3_gcs_score, which has both) never share an Andromeda cache or
-        # overwrite each other's CSV outputs.
-        file_stem <- paste(check_name, checkDescription$checkName, sep = "_")
+        # check_name (normalized "<conceptName>_<cdmTable>") labels the pooled
+        # "<check_name>_overall" rows in the outputs; file_stem additionally
+        # carries the DQ check name and, when the row filters on a unit, the
+        # unit, so no two checks share an Andromeda cache or CSV outputs.
+        # executeDqChecks() stops up front if two rows would still collide.
+        check_name <- .statsBucketName(check["conceptName"], check["cdmTableName"])
+        file_stem <- .statsFileStem(check["conceptName"], check["cdmTableName"],
+                                    checkDescription$checkName, check["unitConceptId"])
 
         # define base file path
         baseFilePath <- file.path(outputFolder, file_stem)
@@ -216,6 +347,12 @@ calculate_mode <- function(x) {
         # behaviour of base R.
         ParallelLogger::logInfo(sprintf("Collecting data from Andromeda for %s", check_name))
         qData <- andromedaObject$query_result %>% dplyr::collect()
+        # Ids as plain-integer strings, so large ids (e.g. 2000000000) are
+        # never written in scientific notation and the synthetic "_overall"
+        # labels share the column type
+        for (idCol in intersect(c("measurement_concept_id", "unit_concept_id", "value_as_concept_id"), names(qData))) {
+          qData[[idCol]] <- .idToChar(qData[[idCol]])
+        }
         rowCount <- nrow(qData)
 
         if (grepl('VALUE_AS_NUMBER_CHECK', sql, TRUE)){
@@ -439,7 +576,7 @@ calculate_mode <- function(x) {
                 dplyr::collect() %>%
                 # the overall rows below carry a synthetic character id, and
                 # bind_rows() will not combine <double> with <character>
-                dplyr::mutate(measurement_concept_id = as.character(measurement_concept_id)),
+                dplyr::mutate(measurement_concept_id = .idToChar(measurement_concept_id)),
               timeQuery %>%
                 dplyr::group_by(unit_concept_id, year, month) %>%
                 dplyr::summarise(
@@ -465,6 +602,7 @@ calculate_mode <- function(x) {
                 ),
                 num_meas = as.integer(num_meas)
               ) %>%
+              dplyr::mutate(unit_concept_id = .idToChar(unit_concept_id)) %>%
               dplyr::select(measurement_concept_id, unit_concept_id, year, month,
                             num_meas, min, mean, max, standard_deviation) %>%
               dplyr::arrange(measurement_concept_id, unit_concept_id, year, month) %>%
@@ -477,7 +615,8 @@ calculate_mode <- function(x) {
               dplyr::count(measurement_concept_id, year, month, name = "num_meas") %>%
               dplyr::arrange(measurement_concept_id, year, month) %>%
               dplyr::collect() %>%
-              dplyr::mutate(num_meas = as.integer(num_meas)) %>%
+              dplyr::mutate(measurement_concept_id = .idToChar(measurement_concept_id),
+                            num_meas = as.integer(num_meas)) %>%
               as.data.frame()
 
             write.csv(concept_time_stats, paste(baseFilePath, 'concept_time_stats.csv', sep = '_'), row.names = FALSE)

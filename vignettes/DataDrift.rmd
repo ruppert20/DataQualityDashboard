@@ -51,7 +51,7 @@ Parameters exposed on `executeDqChecks()`:
 | --- | --- | --- |
 | `computeDrift` | `TRUE` | Toggle the drift extension. |
 | `minRegimeMonths` | `3` | Minimum regime length, in eligible months, enforced during segmentation (`minseglen` of `changepoint.np::cpt.np`). |
-| `maxOriginPoolSize` | `500000` | Maximum number of values kept in the origin pool and in each current-regime pool. Larger pools are replaced by a seeded random subsample. `Inf` disables capping. |
+| `maxOriginPoolSize` | `500000` | Maximum number of values kept in the origin pool and in each current-regime pool. Larger pools are replaced by a seeded random subsample. Must be at least 1000; `Inf` disables capping. |
 | `driftMemoryBudgetMB` | `Inf` | Memory budget for the per-month value lists. `Inf` disables subsampling; a number (MB) or `"auto"` enables it. See *Memory-adaptive subsampling*. |
 | `driftLogLevel` | `"normal"` | `"quiet"` logs one summary line per group plus abort reasons and errors; `"normal"` adds phase-level progress; `"verbose"` is reserved. |
 | `resume` | `TRUE` | Reuse the `numericStats` Andromeda cache when present. Re-running with different drift parameters then replays against the cached rows without querying the database. |
@@ -177,9 +177,12 @@ exist. A month is flagged `is_anomaly` when
 - it is not a regime start and not an extreme month.
 
 PSI on 10 bins cannot distinguish moderate from extreme excursions beyond
-the top bin edge; the Wasserstein arm adds that tail sensitivity. Because of
-the exclusions, each month carries at most one of `is_regime_start`,
-`is_extreme_month` and `is_anomaly`.
+the top bin edge; the Wasserstein arm adds that tail sensitivity. An
+anomaly is never also a regime start or an extreme month, but a month can be
+both a regime start and an extreme month, since the Hampel filter and the
+segmentation run independently. Extreme months stay in the origin and
+current-regime pools, so an outlying month inside regime 1 (for example a
+partial first month) also shifts the origin baseline.
 
 ## Trend, seasonality and bimodality
 
@@ -310,7 +313,8 @@ subsampled months. Report `pct_obs_used` when it is below 100.
 # Output files
 
 Three CSVs are written per `numericStats` check, next to its other outputs,
-named `<conceptName>_<cdmTable>_numericStats_drift_<type>.csv`. Each
+named `<conceptName>_<cdmTable>_numericStats[_unit<id>]_drift_<type>.csv`
+(see the DqdForCohorts vignette for how names are normalized). Each
 contains the per-(concept, unit) rows and the pooled `_overall` rows.
 Empty files with headers are written when nothing could be computed.
 
@@ -383,7 +387,7 @@ edges. It can be reshaped for external tools such as
 | `psi_origin` / `psi_current` | 0 to unbounded | Rules of thumb for large samples: < 0.1 stable, 0.1–0.25 moderate, > 0.25 major shift. See *Sample size and PSI* before applying them to small months. |
 | `wasserstein_origin` / `wasserstein_current` | 0 to unbounded, in value units | Compare with the clinical resolution of the measurement. |
 | `jsd_origin` / `jsd_current` | [0, 1] | Unit-free, so comparable across concepts. |
-| `regime_length_months` | ≥ `minRegimeMonths` | Long regimes indicate persistent baselines. |
+| `regime_length_months` | 1 to N eligible months | At least `minRegimeMonths` whenever change points were searched for (6 or more eligible months); shorter only when the whole series is one short regime. Long regimes indicate persistent baselines. |
 | `trend_tau_mean` | [−1, 1] | Around ±0.5 is typical of a step; beyond ±0.7 with p < 0.05 indicates a smooth trend. |
 | `trend_tau_psi` | [−1, 1] | Positive values mean months move progressively further from the origin. |
 | `delta_*_pct` | percent | Size of the first-to-last regime change. |
@@ -452,6 +456,14 @@ caution, or run `.computeDrift()` with a larger `minMonthObs`.
   threshold is derived from origin months compared with a pool that contains
   them.
 - **PSI depends on sample size** (see above).
+- **Outlying months are not removed from the baselines.** Months flagged
+  by the Hampel filter stay in the origin and current-regime pools, and
+  regime 1 is found from the medians, which a single extreme month does not
+  move. An outlying month inside regime 1 (for example a partial first
+  month, or a backfill loaded into one month) therefore distorts the origin
+  baseline, inflating `*_origin` metrics and the Wasserstein threshold, and
+  can make ordinary months appear anomalous. Inspect `extreme_months` for
+  months inside regime 1 when the first regime looks unusual.
 - **Dip test on discrete data.** Integer-valued or heavily tied measurements
   (heart rate, blood pressure, SpO2, scores) can make `diptest::dip.test`
   reject unimodality for unimodal data, and the origin and last-regime pools

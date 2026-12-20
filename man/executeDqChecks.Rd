@@ -67,7 +67,7 @@ executeDqChecks(
 
 \item{verboseMode}{Boolean to determine if the console will show all execution steps. Default is FALSE}
 
-\item{writeToTable}{Boolean to indicate if the check results will be written to the dqdashboard_results table in the resultsDatabaseSchema. Default is TRUE}
+\item{writeToTable}{Boolean to indicate if the check results will be written to the dqdashboard_results table in the resultsDatabaseSchema. Default is TRUE Values longer than a results-table column (e.g. long concept id lists in concept_id, VARCHAR(255)) are truncated in the uploaded copy only, ending in "..." (checkid keeps a prefix plus a hash of the full id, then "..."); the JSON and CSV outputs keep the full values.}
 
 \item{writeTableName}{The name of the results table. Defaults to `dqdashboard_results`.  Used when sqlOnly or writeToTable is True.}
 

@@ -35,7 +35,7 @@ Imports:
     SqlRender (>= 1.10.1),
     plyr,
     stringr,
-    rlang,
+    rlang (>= 1.0.0),
     tidyselect,
     readr,
     changepoint,

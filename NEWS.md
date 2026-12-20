@@ -92,6 +92,14 @@ Temporal drift analysis
   interpretation.
 
 Other
+- Results written to a database table (`writeToTable`, `writeJsonResultsToTable`,
+  `sqlOnlyIncrementalInsert`) are truncated to the table's column widths,
+  read from `result_dataframe_ddl.sql`; truncated values end in
+  `...`, and `checkid` keeps a prefix plus a hash of the full id (then `...`) so
+  it stays unique. The JSON and CSV outputs keep the full values.
+- Fixed writing results to a database table on platforms that take a
+  `schema.table` name literally (e.g. DuckDB), where rows went to a new table
+  named `schema.table` instead of the results table.
 - Reproducibility banner at the start of each run's log: DQD and R versions,
   platform, time zone, available memory, resolved drift memory budget and all
   input parameters except `connectionDetails` (only its `dbms` is logged).

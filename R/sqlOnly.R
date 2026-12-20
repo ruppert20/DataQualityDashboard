@@ -42,7 +42,6 @@
   resultShell <- .recordResult(check = check, checkDescription = checkDescription, sql = sql)
 
   resultShell$queryText <- gsub(";", "", resultShell$queryText)
-  resultShell$checkDescription <- gsub("\t", " ", gsub("\r", " ", gsub("\n", " ", gsub("'", "''", resultShell$checkDescription))))
 
   # Retrieve the numeric threshold value for the specific check.
   thresholdValue <- .getThreshold(
@@ -57,6 +56,13 @@
     conceptChecks = conceptChecks
   )
 
+  # Values inserted into the results table: shortened to the table's column
+  # widths (the threshold lookup above uses the full values, and queryText is
+  # the executed query, not an inserted value). Quotes are escaped after
+  # truncation so a cut can never split an escaped '' pair.
+  insertValues <- .truncateForResultsTable(resultShell[, setdiff(colnames(resultShell), "queryText"), drop = FALSE])
+  insertValues$checkDescription <- gsub("\t", " ", gsub("\r", " ", gsub("\n", " ", gsub("'", "''", insertValues$checkDescription))))
+
   # Generate the wrapping query for the desired check. This creates a final row for insertion that includes nearly all the metadata for the query (in addition to calling the check query itself)
   # The only metadata that are not included in this wrapping query include:
   # 1. execution_time -- since this query is not being executed (only the SQL is generated), execution_time is not available
@@ -70,18 +76,18 @@
     packageName = "DataQualityDashboard",
     dbms = connectionDetails$dbms,
     queryText = resultShell$queryText,
-    checkName = resultShell$checkName,
-    checkLevel = resultShell$checkLevel,
-    renderedCheckDescription = resultShell$checkDescription,
-    cdmTableName = resultShell$cdmTableName,
-    cdmFieldName = resultShell$cdmFieldName,
-    conceptId = resultShell$conceptId,
-    unitConceptId = resultShell$unitConceptId,
+    checkName = insertValues$checkName,
+    checkLevel = insertValues$checkLevel,
+    renderedCheckDescription = insertValues$checkDescription,
+    cdmTableName = insertValues$cdmTableName,
+    cdmFieldName = insertValues$cdmFieldName,
+    conceptId = insertValues$conceptId,
+    unitConceptId = insertValues$unitConceptId,
     sqlFile = checkDescription$sqlFile,
-    category = resultShell$category,
-    subcategory = resultShell$subcategory,
-    context = resultShell$context,
-    checkId = resultShell$checkId,
+    category = insertValues$category,
+    subcategory = insertValues$subcategory,
+    context = insertValues$context,
+    checkId = insertValues$checkId,
     thresholdValue = thresholdValue
   )
 

@@ -36,6 +36,80 @@
   write(resultJson, file = resultFilename)
 }
 
+#' Widths of the VARCHAR columns of the results table
+#'
+#' Read from `result_dataframe_ddl.sql` so they always match the table that
+#' is created.
+#'
+#' @return A named integer vector: column name (snake case) -> width
+#'
+#' @keywords internal
+.resultsTableWidths <- function() {
+  ddlFile <- system.file("sql", "sql_server", "result_dataframe_ddl.sql", package = "DataQualityDashboard")
+  ddl <- readLines(ddlFile, warn = FALSE)
+  m <- regmatches(ddl, regexec("^\\s*([A-Za-z_]+)\\s+VARCHAR\\((\\d+)\\)", ddl, ignore.case = TRUE))
+  m <- Filter(function(x) length(x) == 3, m)
+  stats::setNames(as.integer(vapply(m, `[`, "", 3)), tolower(vapply(m, `[`, "", 2)))
+}
+
+#' Truncate a string to a byte width, appending a suffix
+#'
+#' @param x      A single string longer than `width`
+#' @param width  Maximum width in bytes
+#' @param suffix Text appended after the kept prefix (counted in the width)
+#'
+#' @return The truncated string
+#'
+#' @keywords internal
+.truncateString <- function(x, width, suffix) {
+  keep <- max(0, width - nchar(suffix, type = "bytes"))
+  out <- substr(x, 1, keep)
+  # non-ASCII characters take more than one byte; trim until the bytes fit
+  while (nchar(out, type = "bytes") > keep && nchar(out) > 0) {
+    out <- substr(out, 1, nchar(out) - 1)
+  }
+  paste0(out, suffix)
+}
+
+#' Truncate check results to the widths of the results table
+#'
+#' Values longer than their results-table column are shortened so the upload
+#' does not fail or get silently cut by the database. Text columns end in
+#' "..."; `checkid` keeps a prefix, then "_", a 32-character hash of the full
+#' id and "...", so truncated ids stay unique and can be matched to the full id
+#' in the local JSON / CSV results, which are not affected.
+#'
+#' @param checkResults A data frame of check results, with camelCase or
+#'                     snake_case column names
+#'
+#' @return The data frame with over-long values truncated
+#'
+#' @keywords internal
+.truncateForResultsTable <- function(checkResults) {
+  widths <- .resultsTableWidths()
+  marker <- "..."
+  for (col in colnames(checkResults)) {
+    key <- if (col %in% c("checkId", "checkid")) "checkid" else SqlRender::camelCaseToSnakeCase(col)
+    if (!key %in% names(widths) || !is.character(checkResults[[col]])) next
+    width <- widths[[key]]
+    x <- checkResults[[col]]
+    over <- which(!is.na(x) & nchar(x, type = "bytes") > width)
+    if (length(over) == 0) next
+    x[over] <- vapply(x[over], function(v) {
+      if (key == "checkid") {
+        .truncateString(v, width, paste0("_", rlang::hash(v), marker))
+      } else {
+        .truncateString(v, width, marker)
+      }
+    }, character(1), USE.NAMES = FALSE)
+    checkResults[[col]] <- x
+    ParallelLogger::logInfo(sprintf(
+      "Truncated %d value(s) of %s to the results table width (%d); the local results keep the full values",
+      length(over), key, width))
+  }
+  checkResults
+}
+
 #' Internal function to write the check results to a table in the database. Requires write access to the database
 #'
 #' @param connectionDetails         A connectionDetails object for connecting to the CDM database
@@ -57,11 +131,12 @@
   connection <- DatabaseConnector::connect(connectionDetails = connectionDetails)
   on.exit(DatabaseConnector::disconnect(connection = connection))
 
-  if (length(cohortDefinitionId > 0)) {
-    tableName <- sprintf("%s.%s_%s", resultsDatabaseSchema, writeTableName, cohortDefinitionId)
+  if (length(cohortDefinitionId) > 0) {
+    unqualifiedTableName <- sprintf("%s_%s", writeTableName, cohortDefinitionId)
   } else {
-    tableName <- sprintf("%s.%s", resultsDatabaseSchema, writeTableName)
+    unqualifiedTableName <- writeTableName
   }
+  tableName <- sprintf("%s.%s", resultsDatabaseSchema, unqualifiedTableName)
 
   ParallelLogger::logInfo(sprintf("Writing results to table %s", tableName))
 
@@ -88,10 +163,18 @@
     }
   }
 
+  # Shorten values to the table's column widths; this changes only the copy
+  # being uploaded, not the caller's results (JSON / CSV keep full values)
+  checkResults <- .truncateForResultsTable(checkResults)
+
   tryCatch(
     expr = {
       DatabaseConnector::insertTable(
-        connection = connection, tableName = tableName, data = checkResults,
+        # schema and table passed separately: a dotted tableName is taken
+        # literally on some platforms (e.g. DuckDB creates a table named
+        # "schema.table" instead of inserting into the one created above)
+        connection = connection, databaseSchema = resultsDatabaseSchema,
+        tableName = unqualifiedTableName, data = checkResults,
         dropTableIfExists = FALSE, createTable = FALSE, tempTable = FALSE
       )
       ParallelLogger::logInfo("Finished writing table")

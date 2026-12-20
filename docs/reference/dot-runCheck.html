@@ -17,7 +17,7 @@
       </button>
       <span class="navbar-brand">
         <a class="navbar-link" href="../index.html">DataQualityDashboard</a>
-        <span class="version label label-default" data-toggle="tooltip" data-placement="bottom" title="">2.8.3</span>
+        <span class="version label label-default" data-toggle="tooltip" data-placement="bottom" title="">2.9.0</span>
       </span>
     </div>
 
@@ -51,6 +51,9 @@
     </li>
     <li>
       <a href="../articles/DqdForCohorts.html">DQD for Cohorts</a>
+    </li>
+    <li>
+      <a href="../articles/DataDrift.html">Temporal Data Drift Analysis</a>
     </li>
     <li>
       <a href="../articles/SqlOnly.html">SQL-only Mode</a>
@@ -142,7 +145,7 @@
   <a href="../news/index.html">Changelog</a>
 </li>
       </ul><ul class="nav navbar-nav navbar-right"><li>
-  <a href="https://ohdsi.github.io/Hades" class="external-link"><img src='https://ohdsi.github.io/Hades/images/hadesMini.png' width=80 height=17 style='vertical-align: top;'></a>
+  <a href="https://ohdsi.github.io/Hades" class="external-link">hadesLogo</a>
 </li>
 <li>
   <a href="https://github.com/OHDSI/DataQualityDashboard/" class="external-link">
@@ -183,10 +186,19 @@
 <span>  <span class="va">cohortDatabaseSchema</span>,</span>
 <span>  <span class="va">cohortTableName</span>,</span>
 <span>  <span class="va">cohortDefinitionId</span>,</span>
+<span>  <span class="va">cohortFilterType</span>,</span>
+<span>  <span class="va">cohortHasDatetime</span>,</span>
+<span>  <span class="va">cdmVersion</span>,</span>
 <span>  <span class="va">outputFolder</span>,</span>
 <span>  <span class="va">sqlOnlyUnionCount</span>,</span>
 <span>  <span class="va">sqlOnlyIncrementalInsert</span>,</span>
-<span>  <span class="va">sqlOnly</span></span>
+<span>  <span class="va">sqlOnly</span>,</span>
+<span>  <span class="va">computeDrift</span>,</span>
+<span>  <span class="va">minRegimeMonths</span>,</span>
+<span>  <span class="va">maxOriginPoolSize</span>,</span>
+<span>  <span class="va">resume</span>,</span>
+<span>  <span class="va">driftMemoryBudgetBytes</span>,</span>
+<span>  <span class="va">driftLogLevel</span></span>
 <span><span class="op">)</span></span></code></pre></div>
     </div>
 
@@ -246,6 +258,18 @@
 <dd><p>The cohort definition id for the cohort you wish to run the DQD on. The package assumes a standard OHDSI cohort table called 'Cohort'</p></dd>
 
 
+<dt id="arg-cohortfiltertype">cohortFilterType<a class="anchor" aria-label="anchor" href="#arg-cohortfiltertype"></a></dt>
+<dd><p>How to filter records by cohort dates (PersonOnly, PersonDate, PersonDateTime)</p></dd>
+
+
+<dt id="arg-cohorthasdatetime">cohortHasDatetime<a class="anchor" aria-label="anchor" href="#arg-cohorthasdatetime"></a></dt>
+<dd><p>Whether the cohort table has datetime columns (cohort_start_datetime, cohort_end_datetime)</p></dd>
+
+
+<dt id="arg-cdmversion">cdmVersion<a class="anchor" aria-label="anchor" href="#arg-cdmversion"></a></dt>
+<dd><p>The CDM version (e.g., "5.3", "5.4")</p></dd>
+
+
 <dt id="arg-outputfolder">outputFolder<a class="anchor" aria-label="anchor" href="#arg-outputfolder"></a></dt>
 <dd><p>The folder to output logs and SQL files to</p></dd>
 
@@ -260,6 +284,30 @@
 
 <dt id="arg-sqlonly">sqlOnly<a class="anchor" aria-label="anchor" href="#arg-sqlonly"></a></dt>
 <dd><p>Should the SQLs be executed (FALSE) or just returned (TRUE)?</p></dd>
+
+
+<dt id="arg-computedrift">computeDrift<a class="anchor" aria-label="anchor" href="#arg-computedrift"></a></dt>
+<dd><p>Whether to compute data drift metrics for numeric checks. Default TRUE.</p></dd>
+
+
+<dt id="arg-minregimemonths">minRegimeMonths<a class="anchor" aria-label="anchor" href="#arg-minregimemonths"></a></dt>
+<dd><p>Minimum months required for a regime, enforced natively by changepoint.np during segmentation (minseglen). Default 3.</p></dd>
+
+
+<dt id="arg-maxoriginpoolsize">maxOriginPoolSize<a class="anchor" aria-label="anchor" href="#arg-maxoriginpoolsize"></a></dt>
+<dd><p>Maximum size of the origin and current-regime reference pools of the drift analysis. A larger pool is replaced by a reproducibly-seeded random subsample. Pass `Inf` to disable capping. Default 500000.</p></dd>
+
+
+<dt id="arg-resume">resume<a class="anchor" aria-label="anchor" href="#arg-resume"></a></dt>
+<dd><p>Whether to resume from existing Andromeda cache files. Default TRUE.</p></dd>
+
+
+<dt id="arg-driftmemorybudgetbytes">driftMemoryBudgetBytes<a class="anchor" aria-label="anchor" href="#arg-driftmemorybudgetbytes"></a></dt>
+<dd><p>Per-worker memory budget (bytes) for drift subsampling.</p></dd>
+
+
+<dt id="arg-driftloglevel">driftLogLevel<a class="anchor" aria-label="anchor" href="#arg-driftloglevel"></a></dt>
+<dd><p>Verbosity of drift-computation log output ("quiet", "normal", or "verbose").</p></dd>
 
 </dl></div>
     <div id="value">
@@ -279,7 +327,7 @@
 </div>
 
 <div class="pkgdown">
-  <p></p><p>Site built with <a href="https://pkgdown.r-lib.org/" class="external-link">pkgdown</a> 2.1.2.</p>
+  <p></p><p>Site built with <a href="https://pkgdown.r-lib.org/" class="external-link">pkgdown</a> 2.2.1.</p>
 </div>
 
       </footer></div>

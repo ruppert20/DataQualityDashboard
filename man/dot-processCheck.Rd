@@ -39,13 +39,13 @@ the numerical result.}
 
 \item{cdmVersion}{The CDM version (e.g., "5.3", "5.4")}
 
-\item{resume}{If TRUE and a per-check Andromeda cache file already exists at `<baseFilePath>.andromeda`, load it and skip re-running the SQL query. If FALSE, or if no cache file is present, run the query and (re)write the cache. Cached Andromeda files are keyed only by file name (`<conceptName>_<cdmTable>_<checkName>`); after changing the SQL, concept set, cohort or filters of a check, delete the corresponding `.andromeda` file to avoid loading stale results.}
+\item{resume}{If TRUE and a per-check Andromeda cache file already exists at `<baseFilePath>.andromeda`, load it and skip re-running the SQL query. If FALSE, or if no cache file is present, run the query and (re)write the cache. Cached Andromeda files are keyed only by file name (`<conceptName>_<cdmTable>_<checkName>[_unit<id>]`); after changing the SQL, concept set, cohort or filters of a check, delete the corresponding `.andromeda` file to avoid loading stale results.}
 
 \item{computeDrift}{Whether to run the temporal drift extension on numeric checks. Default TRUE.}
 
 \item{minRegimeMonths}{Minimum months required for a regime, enforced natively by changepoint.np during segmentation (minseglen). Default 3.}
 
-\item{maxOriginPoolSize}{Maximum size of the origin reference pool for Wasserstein / PSI / JSD comparisons; see `.computeDrift` for details. Default 500000.}
+\item{maxOriginPoolSize}{Maximum size of the origin and current-regime reference pools of the drift analysis; see `.computeDrift` for details. Default 500000.}
 
 \item{driftMemoryBudgetBytes}{Per-worker memory budget (in bytes) used to decide when to subsample large months.}
 

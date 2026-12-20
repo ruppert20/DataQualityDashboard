@@ -9,7 +9,7 @@ Concept-level statistics checks
   row of the concept-level threshold CSV. The raw rows of the concept set are
   streamed into an Andromeda cache file and summarized in R, so aggregation
   work does not run on the CDM database. Outputs per check, named
-  `<conceptName>_<cdmTable>_<checkName>_<suffix>.csv`: `_stats.csv`,
+  `<conceptName>_<cdmTable>_<checkName>[_unit<id>]_<suffix>.csv`: `_stats.csv`,
   `_value_as_concept_stats.csv` and `_numeric_time_stats.csv`
   (`numericStats`), `_stats.csv` and `_concept_time_stats.csv`
   (`conceptStats`). At the end of a run, the files written during that run
@@ -17,16 +17,21 @@ Concept-level statistics checks
   `aggregated_value_as_concept_stats.csv` and `aggregated_concept_stats.csv`.
   `conceptName` is normalized for file names, `_unit<id>` is added when a
   row filters on a unit, and the run stops up front if two rows would share
-  output files. Concept ids are written as plain integers.
+  output files (names compared ignoring case). Concept ids are written as
+  plain integers.
 - `percent_patients` / `percent_visits` use the persons and visits in
   `VISIT_OCCURRENCE` (within the cohort period, in the check's date or
-  datetime mode) as denominator and can exceed 100%.
+  datetime mode) as denominator and can exceed 100%; they are NA when the
+  denominator is 0.
 - In `sqlOnly` mode only the raw-row queries of these checks are written;
   with `sqlOnlyIncrementalInsert` they are skipped.
 - Monthly statistics, drift and `min_date` / `max_date` use the record's date
   column; the datetime is returned as stored. Visit counts ignore NULL
   `visit_occurrence_id`.
-- These checks always report as passed; their results are the CSV files.
+- These checks report no violations unless their query or computation fails;
+  their results are the CSV files.
+- A check on a table missing from `OMOP_CDMv*_Date_Columns.csv` is recorded
+  with an error naming the missing entry.
 - New `resume` parameter on `executeDqChecks()` (default `TRUE`): reuse the
   per-check Andromeda cache files of an earlier run instead of re-running the
   queries. Delete the `.andromeda` files after changing the SQL, concept set,
@@ -39,23 +44,30 @@ Cohorts and filters
 - New `cohortFilterType` parameter on `executeDqChecks()`: `"PersonOnly"`
   (default), `"PersonDate"` or `"PersonDateTime"` to restrict records to the
   cohort periods. `"PersonDateTime"` compares record start/end datetimes with
-  the cohort datetimes. It falls back to comparing dates, with a warning,
-  when the CDM table has no datetime columns or the cohort's
+  the cohort datetimes. It falls back to comparing dates when the CDM table
+  has no datetime columns, and, with a warning, when the cohort's
   `cohort_start_datetime` / `cohort_end_datetime` are missing or not
-  populated for every cohort row. In `sqlOnly` mode the requested mode is
+  populated for every cohort row. A record with an end date but no end
+  datetime is compared as a point at its start datetime. In `sqlOnly` mode the requested mode is
   used as given. Date columns per table are configured in
   `inst/csv/OMOP_CDMv*_Date_Columns.csv`. Date filtering applies to the
   `plausibleUnitConceptIds`, `plausibleValueLow`, `plausibleValueHigh`,
   `numericStats` and `conceptStats` checks; other checks restrict to cohort
-  persons only.
+  persons only. Persons with several cohort rows contribute their records
+  once per matching cohort row.
+- `cohortDefinitionId` must be a single id.
 - Table and field names are matched case-insensitively when assigning the Not
   Applicable status and when applying `tablesToExclude`.
 - New `additionalSQLFilters` column in the concept-level threshold CSVs; the
   filter is added to the WHERE clause as `AND (m.<filter>)` by the same five
-  checks.
-- `plausibleValueLow` / `plausibleValueHigh` accept a comma-separated list of
-  concept ids. Rows without a unit check records whose `unit_concept_id` is
-  NULL or 0.
+  checks. It must start with a column name and must not contain `{`, `}`,
+  `@` or `;`.
+- `plausibleValueLow` / `plausibleValueHigh` (and `plausibleUnitConceptIds`)
+  accept a comma-separated list of concept ids. Rows without a unit (empty,
+  `NA` or `-1`) check records whose `unit_concept_id` is NULL or 0.
+- Concept ids with a short scientific form (e.g. 2000000000) now match their
+  thresholds, and padded values such as `"   -1"` from the threshold CSV are
+  trimmed before use.
 
 Temporal drift analysis
 - New `computeDrift` parameter on `executeDqChecks()` (default `TRUE`). Each
@@ -85,8 +97,11 @@ Temporal drift analysis
   `pct_obs_used` and related columns.
 - New `driftLogLevel` parameter (`"quiet"`, `"normal"`, `"verbose"`). Drift
   log lines are prefixed `[drift/<concept>/<unit>]`.
-- Drift sampling uses its own seeds and restores the caller's random-number
-  state.
+- Drift sampling uses its own seeds, applied after putting each group's rows
+  in a canonical order, so results do not depend on the order the database
+  returns rows; the caller's random-number state is restored.
+- `minRegimeMonths` must be a whole number. When no group can be processed,
+  the drift CSVs are written with headers only.
 - A drift failure is logged and does not fail the `numericStats` check.
 - See the `DataDrift` vignette for methods, output schemas and
   interpretation.
@@ -97,6 +112,9 @@ Other
   read from `result_dataframe_ddl.sql`; truncated values end in
   `...`, and `checkid` keeps a prefix plus a hash of the full id (then `...`) so
   it stays unique. The JSON and CSV outputs keep the full values.
+- Fixed `writeToCsv = TRUE` with the default `csvFile`, which failed at the
+  end of the run.
+- `numThreads` must be a whole number >= 1 and `writeToCsv` a logical.
 - Fixed writing results to a database table on platforms that take a
   `schema.table` name literally (e.g. DuckDB), where rows went to a new table
   named `schema.table` instead of the results table.

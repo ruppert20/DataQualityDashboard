@@ -152,7 +152,7 @@ DataQualityDashboard::executeDqChecks(connectionDetails = connectionDetails,
                               checkNames = checkNames)
 
 # inspect logs ----------------------------------------------------------------------------
-ParallelLogger::launchLogViewer(logFileName = file.path(outputFolder, cdmSourceName, 
+ParallelLogger::launchLogViewer(logFileName = file.path(outputFolder,
                                                         sprintf("log_DqDashboard_%s.txt", cdmSourceName)))
 
 # (OPTIONAL) if you want to write the JSON file to the results table separately -----------------------------

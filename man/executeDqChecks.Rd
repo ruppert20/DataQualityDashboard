@@ -53,7 +53,7 @@ executeDqChecks(
 
 \item{cdmSourceName}{The name of the CDM data source}
 
-\item{numThreads}{The number of concurrent threads to use to execute the queries}
+\item{numThreads}{The number of concurrent threads to use to execute the queries (a whole number >= 1)}
 
 \item{sqlOnly}{Should the SQLs be executed (FALSE) or just returned (TRUE)?}
 
@@ -67,7 +67,7 @@ executeDqChecks(
 
 \item{verboseMode}{Boolean to determine if the console will show all execution steps. Default is FALSE}
 
-\item{writeToTable}{Boolean to indicate if the check results will be written to the dqdashboard_results table in the resultsDatabaseSchema. Default is TRUE Values longer than a results-table column (e.g. long concept id lists in concept_id, VARCHAR(255)) are truncated in the uploaded copy only, ending in "..." (checkid keeps a prefix plus a hash of the full id, then "..."); the JSON and CSV outputs keep the full values.}
+\item{writeToTable}{Boolean to indicate if the check results will be written to the dqdashboard_results table in the resultsDatabaseSchema. Default is TRUE. Values longer than a results-table column (e.g. long concept id lists in concept_id, VARCHAR(255)) are truncated in the uploaded copy only, ending in "..." (checkid keeps a prefix plus a hash of the full id, then "..."); the JSON and CSV outputs keep the full values.}
 
 \item{writeTableName}{The name of the results table. Defaults to `dqdashboard_results`.  Used when sqlOnly or writeToTable is True.}
 
@@ -77,11 +77,11 @@ executeDqChecks(
 
 \item{checkLevels}{Choose which DQ check levels to execute. Default is all 3 (TABLE, FIELD, CONCEPT)}
 
-\item{checkNames}{(OPTIONAL) Choose which check names to execute. Names can be found in inst/csv/OMOP_CDM_v[cdmVersion]_Check_Descriptions.csv. Note that "cdmTable", "cdmField" and "measureValueCompleteness" are always executed.}
+\item{checkNames}{(OPTIONAL) Choose which check names to execute. Names can be found in inst/csv/OMOP_CDMv[cdmVersion]_Check_Descriptions.csv. Only the named checks run; include "cdmTable", "cdmField" and "measureValueCompleteness" for the Not Applicable status to account for missing or empty tables and fields (a warning is given otherwise).}
 
 \item{checkSeverity}{Choose which DQ check severity levels to execute. Default is all 3 (fatal, convention, characterization)}
 
-\item{cohortDefinitionId}{The cohort definition id for the cohort you wish to run the DQD on. The package assumes a standard OHDSI cohort table
+\item{cohortDefinitionId}{The cohort definition id (a single id) for the cohort you wish to run the DQD on. The package assumes a standard OHDSI cohort table
 with the fields cohort_definition_id and subject_id.}
 
 \item{cohortDatabaseSchema}{The schema where the cohort table is located.}
@@ -92,7 +92,7 @@ with the fields cohort_definition_id and subject_id.}
 - "PersonOnly": Filter only by person_id (no date filtering)
 - "PersonDate": Filter by person_id AND date columns within cohort period
 - "PersonDateTime": Filter by person_id AND record start/end datetimes against cohort_start_datetime / cohort_end_datetime;
-  records with a NULL start datetime are excluded. Falls back to the "PersonDate" comparison, with a warning, when the CDM table has no datetime columns or the
+  records with a NULL start datetime are excluded. Falls back to the "PersonDate" comparison when the CDM table has no datetime columns (silently) or, with a warning, when the
   cohort table's cohort_start_datetime / cohort_end_datetime are missing or not populated for every row of the cohort. With sqlOnly = TRUE the database is not
   inspected and datetime comparisons are generated as requested.
 Default is "PersonOnly". Date filtering applies only to the concept-level plausibleUnitConceptIds, plausibleValueLow, plausibleValueHigh, numericStats and conceptStats checks; all other checks restrict to cohort persons only (as with "PersonOnly"). See the DqdForCohorts vignette.}
@@ -109,13 +109,13 @@ Default is "PersonOnly". Date filtering applies only to the concept-level plausi
 
 \item{computeDrift}{Boolean to enable the temporal data-drift analysis on numeric checks. Emits per (concept, unit) and pooled bucket-by-unit rows containing PSI, Wasserstein-1, and JSD against both the first-regime baseline and the current-regime baseline; non-parametric PELT change-point segmentation on monthly medians via changepoint.np; and a Hampel-filter outlier flag on monthly means. Adds three CSVs alongside the existing numeric stats outputs. Default TRUE.}
 
-\item{minRegimeMonths}{Minimum months required for a regime, enforced natively by changepoint.np during segmentation (minseglen). Default is 3.}
+\item{minRegimeMonths}{Minimum months required for a regime, enforced natively by changepoint.np during segmentation (minseglen). A whole number >= 1. Default is 3.}
 
 \item{maxOriginPoolSize}{Maximum number of values kept in each reference pool of the drift analysis: the origin (first-regime) pool and each current-regime pool. A larger pool is replaced by a reproducibly-seeded random subsample without replacement, drawn once per (concept, unit, pool) and used for every monthly comparison against that pool. Must be at least 1000; pass `Inf` to disable capping. Default is 500000.}
 
 \item{resume}{Boolean controlling whether the Andromeda cache files of the numericStats and conceptStats checks are reused when present. TRUE (default) loads a check's cached query result instead of re-running its SQL. The cache is keyed only by file name, so delete the `.andromeda` files (or set FALSE) after changing the SQL, concept set, cohort, cohortFilterType or additionalSQLFilters.}
 
-\item{driftMemoryBudgetMB}{Memory budget (in MB) that bounds the size of the per-month value lists built by the drift computation; months of very high-volume concepts are randomly subsampled to fit. The raw query result is already held in R memory when drift runs, so this limits drift's additional working set, not the total. Accepts `Inf` (default; no subsampling, so results do not depend on the machine), a numeric MB value (divided by `numThreads` for per-worker share), or `"auto"` (uses 25% of the free system memory detected at start-up, divided by `numThreads`; results then depend on the memory available at run time). Subsamples are seeded per (concept, unit, month), so a given budget gives reproducible results. When subsampling occurs, per-concept summary rows record `subsampled_any`, `pct_obs_used`, `n_months_subsampled`, `subsample_cap_big_months`, and per-month rows record both `n_obs` (original) and `n_obs_used`.}
+\item{driftMemoryBudgetMB}{Memory budget (in MB) that bounds the size of the per-month value lists built by the drift computation; months of very high-volume concepts are randomly subsampled to fit. The raw query result is already held in R memory when drift runs, so this limits drift's additional working set, not the total. Accepts `Inf` (default; no subsampling, so results do not depend on the machine), a numeric MB value (divided by `numThreads` for per-worker share), or `"auto"` (uses 25\% of the free system memory detected at start-up, divided by `numThreads`, or Inf if detection fails, e.g. on Windows without wmic; results then depend on the memory available at run time). Subsamples are seeded per (concept, unit, month), so a given budget gives reproducible results. When subsampling occurs, per-concept summary rows record `subsampled_any`, `pct_obs_used`, `n_months_subsampled`, `subsample_cap_big_months`, and per-month rows record both `n_obs` (original) and `n_obs_used`.}
 
 \item{driftLogLevel}{Verbosity of drift-computation log output. `"quiet"` emits only the per-concept summary line + abort reasons + errors (roughly 1 line per concept, plus 2 for the whole run). `"normal"` (default) also emits phase-level progress inside each concept (~10 lines per concept). `"verbose"` reserved for future per-call diagnostics.}
 }

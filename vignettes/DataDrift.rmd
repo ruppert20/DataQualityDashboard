@@ -53,12 +53,18 @@ Parameters exposed on `executeDqChecks()`:
 | `minRegimeMonths` | `3` | Minimum regime length, in eligible months, enforced during segmentation (`minseglen` of `changepoint.np::cpt.np`). |
 | `maxOriginPoolSize` | `500000` | Maximum number of values kept in the origin pool and in each current-regime pool. Larger pools are replaced by a seeded random subsample. Must be at least 1000; `Inf` disables capping. |
 | `driftMemoryBudgetMB` | `Inf` | Memory budget for the per-month value lists. `Inf` disables subsampling; a number (MB) or `"auto"` enables it. See *Memory-adaptive subsampling*. |
-| `driftLogLevel` | `"normal"` | `"quiet"` logs one summary line per group plus abort reasons and errors; `"normal"` adds phase-level progress; `"verbose"` is reserved. |
+| `driftLogLevel` | `"normal"` | `"quiet"` logs, per check, the drift entry and exit lines and, per group, its completion line, subsampling notices, skip or abort reasons, warnings and errors; `"normal"` adds phase-level progress inside each group; `"verbose"` currently behaves like `"normal"`. |
 | `resume` | `TRUE` | Reuse the `numericStats` Andromeda cache when present. Re-running with different drift parameters then replays against the cached rows without querying the database. |
 
 The remaining settings are arguments of the internal function
 `.computeDrift()` and are not exposed on `executeDqChecks()`. Changing them
-requires calling `.computeDrift()` directly on a collected query result:
+requires calling `DataQualityDashboard:::.computeDrift()` directly on a
+collected query result, with these caveats: `minRegimeMonths` has no default
+there and must be given; `bucketName` should be set to
+`"<conceptName>_<cdmTable>"` (its default, the base name of `baseFilePath`,
+includes the check name, so the pooled `_overall` labels would not match the
+stats roll-ups); and the three drift CSVs are written at `baseFilePath`,
+replacing any written by the check.
 
 | Argument | Default | Meaning |
 | --- | --- | --- |
@@ -86,8 +92,9 @@ Two kinds of group are analyzed with the same pipeline:
 - **Per (concept, unit)**: one group per `measurement_concept_id` and
   `unit_concept_id`.
 - **Pooled (bucket, unit)**: all concepts of the check that share a unit are
-  pooled, with `measurement_concept_id = "<conceptName>_<cdmTable>_overall"`
-  (for example `IC3_heart_rate_measurement_overall`). This matches the
+  pooled. Their `measurement_concept_id` is
+  `<conceptName>_<cdmTable>_overall` (for example
+  `IC3_heart_rate_measurement_overall`). This matches the
   roll-up rows of the `numericStats` CSVs. The pooled view shows shifts that
   only appear after combining synonymous concepts, for example when records
   migrate from one concept id to another while the measurement itself is
@@ -133,8 +140,8 @@ shorter). There is no post-hoc merging of short regimes.
 
 ## Origin and current-regime baselines
 
-- **Origin baseline**: the pooled raw values of all months in regime 1. The
-  reference therefore never straddles a detected change. If it holds fewer
+- **Origin baseline**: the pooled raw values of all months in regime 1, so
+  the reference ends at the first *detected* change. If it holds fewer
   than `minMonthObs` values the group is skipped. If it holds more than
   `maxOriginPoolSize` values, a seeded random subsample of that size is used.
 - **Current-regime baseline**: for each month, the pooled raw values of the
@@ -197,7 +204,7 @@ partial first month) also shifts the origin baseline.
   which have high autocorrelation at every lag.
 - **Bimodality**: Hartigan's dip test (`diptest::dip.test`) on the origin
   pool and on the pooled values of the last regime, each with at least 20
-  values.
+  values. Both pools are capped at `maxOriginPoolSize` (seeded subsamples).
 
 ## First-versus-last regime deltas
 
@@ -208,7 +215,7 @@ essentially 0, or when there is only one regime).
 
 ## Priority score
 
-`priority_score = max(max_psi_origin, max_psi_current) × log10(1 + total_n_obs)`,
+`priority_score = max(max_psi_origin, max_psi_current) * log10(1 + total_n_obs)`,
 where `total_n_obs` counts all non-missing values of the group, including
 those in insufficient months. It combines drift magnitude and data volume
 into one sortable number.
@@ -226,11 +233,11 @@ eligible months long.
 | `stable` | `psi_max < 0.1` AND at most 1 regime. When it matches, no other rule is evaluated. |
 | `bimodal_change` | The dip-test p-values of the origin and the last regime fall on opposite sides of 0.05. |
 | `seasonal` | `seasonality_significant` is TRUE. |
-| `transient_anomalies` | At least 1 anomalous month AND `max_psi_current > 2 × driftPsiThreshold` AND the longest regime is at least 6 months. |
-| `scale_shift` | Two-regime step AND `|delta_sd_pct| > 20` AND `|delta_mean_pct| < 10`. |
-| `tail_shift` | Two-regime step AND (`|delta_p5_pct| > 15` OR `|delta_p95_pct| > 15`) AND `|delta_mean_pct| < 5` AND `|delta_sd_pct| < 15`. |
-| `location_shift` | Two-regime step AND `|delta_mean_pct| > 10` AND `|delta_sd_pct| < 20`. |
-| `monotonic_trend` | `trend_pvalue_mean < 0.05` AND `|trend_tau_mean| > 0.7`. The strict tau excludes steps (a two-regime step gives a tau near 0.5). |
+| `transient_anomalies` | At least 1 anomalous month AND `max_psi_current > 2 * driftPsiThreshold` AND the longest regime is at least 6 months. |
+| `scale_shift` | Two-regime step AND `abs(delta_sd_pct) > 20` AND `abs(delta_mean_pct) < 10`. |
+| `tail_shift` | Two-regime step AND (`abs(delta_p5_pct) > 15` OR `abs(delta_p95_pct) > 15`) AND `abs(delta_mean_pct) < 5` AND `abs(delta_sd_pct) < 15`. |
+| `location_shift` | Two-regime step AND `abs(delta_mean_pct) > 10` AND `abs(delta_sd_pct) < 20`. |
+| `monotonic_trend` | `trend_pvalue_mean < 0.05` AND `abs(trend_tau_mean) > 0.7`. The strict tau excludes steps (a two-regime step gives a tau near 0.5). |
 | `step_change` | Two-regime step. |
 | `gradual_drift` | No other rule matched. |
 
@@ -276,7 +283,10 @@ at the start of `executeDqChecks()`:
 - a number is taken as MB and divided by `numThreads`;
 - `"auto"` takes 25% of the free system memory detected at start-up
   (`/proc/meminfo` on Linux, `vm_stat` on macOS, `wmic` on Windows), divided
-  by `numThreads`. Results then depend on the memory free at run time.
+  by `numThreads`. Results then depend on the memory free at run time. If
+  detection fails (for example on recent Windows versions without `wmic`),
+  the budget silently becomes `Inf` (no subsampling); the run-configuration
+  banner at the top of the log shows the resolved budget.
 
 For each group, the byte budget is converted to a value budget,
 `allowed = budget_bytes / (8 * safetyFactor)`. Months whose count fits under
@@ -290,11 +300,11 @@ the same result, and the caller's random-number state is left unchanged.
 **Worked example.** Budget 10 MB, safety factor 5, 24 months where 6 have 40
 values and 18 have 2,000,000 values each:
 
-- `allowed = 10 × 1024² / (8 × 5) = 262,144` values
-- first fair share `262,144 / 24 ≈ 10,922`: the 6 small months are kept
+- `allowed = 10 * 1024^2 / (8 * 5) = 262,144` values
+- first fair share `262,144 / 24 ~ 10,922`: the 6 small months are kept
   (240 values)
-- remaining `262,144 − 240 = 261,904` values for 18 months: cap
-  `⌊261,904 / 18⌋ = 14,550`
+- remaining `262,144 - 240 = 261,904` values for 18 months: cap
+  `floor(261,904 / 18) = 14,550`
 
 Every monthly row records `n_obs` (original) and `n_obs_used`, and the
 summary records `subsampled_any`, `pct_obs_used`, `total_obs_original`,
@@ -313,10 +323,19 @@ subsampled months. Report `pct_obs_used` when it is below 100.
 # Output files
 
 Three CSVs are written per `numericStats` check, next to its other outputs,
-named `<conceptName>_<cdmTable>_numericStats[_unit<id>]_drift_<type>.csv`
+named
+
+```
+<conceptName>_<cdmTable>_numericStats[_unit<id>]_drift_<type>.csv
+```
+
 (see the DqdForCohorts vignette for how names are normalized). Each
 contains the per-(concept, unit) rows and the pooled `_overall` rows.
-Empty files with headers are written when nothing could be computed.
+When drift runs but no group can be processed (for example every month has
+fewer than `minMonthObs` values), the files contain only their headers. No
+drift files are written when the check returns no rows or when
+`computeDrift = FALSE`; drift files left in the output folder by an earlier
+run are then not removed, so check their modification time.
 
 ## `_drift_monthly.csv`
 
@@ -348,8 +367,8 @@ One row per (concept, unit) group that could be processed.
 | `origin_n_months` | Eligible months in regime 1 |
 | `origin_n_obs`, `origin_n_obs_available`, `origin_pool_capped` | Values in the origin pool after capping, before capping, and whether the cap applied |
 | `n_bins` | Realized number of bins |
-| `n_regimes` | Number of regimes |
-| `regime_change_months`, `regime_lengths_months` | `;`-separated regime start months and their lengths (eligible months), aligned |
+| `n_regimes` | Number of regimes, including regime 1 (1 means no change was detected) |
+| `regime_change_months`, `regime_lengths_months` | `;`-separated regime start months and their lengths (eligible months), aligned. The first entry is the start of regime 1, so a series without a change has one entry |
 | `current_regime_start`, `current_regime_length_months` | Start and length of the last regime |
 | `min_regime_length_months`, `max_regime_length_months` | Shortest and longest regime |
 | `n_anomalous_months`, `anomalous_months` | Count and `;`-separated list of anomaly months |
@@ -378,7 +397,7 @@ edges. It can be reshaped for external tools such as
 | `measurement_concept_id`, `unit_concept_id`, `year_month` | Group and month |
 | `bin_index` | Bin number, 1 to `n_bins` |
 | `bin_lower`, `bin_upper` | Bin edges; the outer edges are `-Inf` and `Inf` |
-| `count`, `proportion` | Values in the bin and their share of the month |
+| `count`, `proportion` | Values in the bin and their share of the month, counted over the values actually used (`n_obs_used`, after any memory-adaptive subsampling) |
 
 # Interpreting results
 
@@ -388,8 +407,8 @@ edges. It can be reshaped for external tools such as
 | `wasserstein_origin` / `wasserstein_current` | 0 to unbounded, in value units | Compare with the clinical resolution of the measurement. |
 | `jsd_origin` / `jsd_current` | [0, 1] | Unit-free, so comparable across concepts. |
 | `regime_length_months` | 1 to N eligible months | At least `minRegimeMonths` whenever change points were searched for (6 or more eligible months); shorter only when the whole series is one short regime. Long regimes indicate persistent baselines. |
-| `trend_tau_mean` | [−1, 1] | Around ±0.5 is typical of a step; beyond ±0.7 with p < 0.05 indicates a smooth trend. |
-| `trend_tau_psi` | [−1, 1] | Positive values mean months move progressively further from the origin. |
+| `trend_tau_mean` | [-1, 1] | Around +/-0.5 is typical of a step; beyond +/-0.7 with p < 0.05 indicates a smooth trend. |
+| `trend_tau_psi` | [-1, 1] | Positive values mean months move progressively further from the origin. |
 | `delta_*_pct` | percent | Size of the first-to-last regime change. |
 | `priority_score` | 0 to unbounded | Sort descending to triage. |
 

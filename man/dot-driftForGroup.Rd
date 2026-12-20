@@ -33,7 +33,7 @@ pooled group this is `"<bucketName>_overall"`.}
 
 \item{uid}{`unit_concept_id` label for the emitted rows.}
 
-\item{minMonthObs, nBins, changepointPenalty, driftPsiThreshold, wassersteinAnomalyMultiplier, hampelWindowMonths, hampelThreshold, minRegimeMonths, memoryBudgetBytes, safetyFactor, driftLogLevel}{See `.computeDrift`.}
+\item{minMonthObs, nBins, changepointPenalty, driftPsiThreshold, wassersteinAnomalyMultiplier, hampelWindowMonths, hampelThreshold, minRegimeMonths, maxOriginPoolSize, memoryBudgetBytes, safetyFactor, driftLogLevel}{See `.computeDrift`.}
 }
 \value{
 List with elements `monthly`, `summary`, `histogram`, or NULL if

@@ -43,6 +43,8 @@ navbar:
         href: articles/AddNewCheck.html
       - text: DQD for Cohorts
         href: articles/DqdForCohorts.html
+      - text: Temporal Data Drift Analysis
+        href: articles/DataDrift.html
       - text: SQL-only Mode
         href: articles/SqlOnly.html
     checks:

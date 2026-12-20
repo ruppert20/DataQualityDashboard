@@ -17,7 +17,7 @@
       </button>
       <span class="navbar-brand">
         <a class="navbar-link" href="../index.html">DataQualityDashboard</a>
-        <span class="version label label-default" data-toggle="tooltip" data-placement="bottom" title="">2.8.3</span>
+        <span class="version label label-default" data-toggle="tooltip" data-placement="bottom" title="">2.9.0</span>
       </span>
     </div>
 
@@ -51,6 +51,9 @@
     </li>
     <li>
       <a href="../articles/DqdForCohorts.html">DQD for Cohorts</a>
+    </li>
+    <li>
+      <a href="../articles/DataDrift.html">Temporal Data Drift Analysis</a>
     </li>
     <li>
       <a href="../articles/SqlOnly.html">SQL-only Mode</a>
@@ -142,7 +145,7 @@
   <a href="../news/index.html">Changelog</a>
 </li>
       </ul><ul class="nav navbar-nav navbar-right"><li>
-  <a href="https://ohdsi.github.io/Hades" class="external-link"><img src='https://ohdsi.github.io/Hades/images/hadesMini.png' width=80 height=17 style='vertical-align: top;'></a>
+  <a href="https://ohdsi.github.io/Hades" class="external-link">hadesLogo</a>
 </li>
 <li>
   <a href="https://github.com/OHDSI/DataQualityDashboard/" class="external-link">
@@ -192,12 +195,19 @@
 <span>  cohortDefinitionId <span class="op">=</span> <span class="fu"><a href="https://rdrr.io/r/base/c.html" class="external-link">c</a></span><span class="op">(</span><span class="op">)</span>,</span>
 <span>  cohortDatabaseSchema <span class="op">=</span> <span class="va">resultsDatabaseSchema</span>,</span>
 <span>  cohortTableName <span class="op">=</span> <span class="st">"cohort"</span>,</span>
+<span>  cohortFilterType <span class="op">=</span> <span class="st">"PersonOnly"</span>,</span>
 <span>  tablesToExclude <span class="op">=</span> <span class="fu"><a href="https://rdrr.io/r/base/c.html" class="external-link">c</a></span><span class="op">(</span><span class="st">"CONCEPT"</span>, <span class="st">"VOCABULARY"</span>, <span class="st">"CONCEPT_ANCESTOR"</span>,</span>
 <span>    <span class="st">"CONCEPT_RELATIONSHIP"</span>, <span class="st">"CONCEPT_CLASS"</span>, <span class="st">"CONCEPT_SYNONYM"</span>, <span class="st">"RELATIONSHIP"</span>, <span class="st">"DOMAIN"</span><span class="op">)</span>,</span>
 <span>  cdmVersion <span class="op">=</span> <span class="st">"5.3"</span>,</span>
 <span>  tableCheckThresholdLoc <span class="op">=</span> <span class="st">"default"</span>,</span>
 <span>  fieldCheckThresholdLoc <span class="op">=</span> <span class="st">"default"</span>,</span>
-<span>  conceptCheckThresholdLoc <span class="op">=</span> <span class="st">"default"</span></span>
+<span>  conceptCheckThresholdLoc <span class="op">=</span> <span class="st">"default"</span>,</span>
+<span>  computeDrift <span class="op">=</span> <span class="cn">TRUE</span>,</span>
+<span>  minRegimeMonths <span class="op">=</span> <span class="fl">3</span>,</span>
+<span>  maxOriginPoolSize <span class="op">=</span> <span class="fl">5e+05</span>,</span>
+<span>  resume <span class="op">=</span> <span class="cn">TRUE</span>,</span>
+<span>  driftMemoryBudgetMB <span class="op">=</span> <span class="cn">Inf</span>,</span>
+<span>  driftLogLevel <span class="op">=</span> <span class="st">"normal"</span></span>
 <span><span class="op">)</span></span></code></pre></div>
     </div>
 
@@ -226,7 +236,7 @@
 
 
 <dt id="arg-numthreads">numThreads<a class="anchor" aria-label="anchor" href="#arg-numthreads"></a></dt>
-<dd><p>The number of concurrent threads to use to execute the queries</p></dd>
+<dd><p>The number of concurrent threads to use to execute the queries (a whole number &gt;= 1)</p></dd>
 
 
 <dt id="arg-sqlonly">sqlOnly<a class="anchor" aria-label="anchor" href="#arg-sqlonly"></a></dt>
@@ -254,7 +264,7 @@
 
 
 <dt id="arg-writetotable">writeToTable<a class="anchor" aria-label="anchor" href="#arg-writetotable"></a></dt>
-<dd><p>Boolean to indicate if the check results will be written to the dqdashboard_results table in the resultsDatabaseSchema. Default is TRUE</p></dd>
+<dd><p>Boolean to indicate if the check results will be written to the dqdashboard_results table in the resultsDatabaseSchema. Default is TRUE. Values longer than a results-table column (e.g. long concept id lists in concept_id, VARCHAR(255)) are truncated in the uploaded copy only, ending in "..." (checkid keeps a prefix plus a hash of the full id, then "..."); the JSON and CSV outputs keep the full values.</p></dd>
 
 
 <dt id="arg-writetablename">writeTableName<a class="anchor" aria-label="anchor" href="#arg-writetablename"></a></dt>
@@ -274,7 +284,7 @@
 
 
 <dt id="arg-checknames">checkNames<a class="anchor" aria-label="anchor" href="#arg-checknames"></a></dt>
-<dd><p>(OPTIONAL) Choose which check names to execute. Names can be found in inst/csv/OMOP_CDM_v[cdmVersion]_Check_Descriptions.csv. Note that "cdmTable", "cdmField" and "measureValueCompleteness" are always executed.</p></dd>
+<dd><p>(OPTIONAL) Choose which check names to execute. Names can be found in inst/csv/OMOP_CDMv[cdmVersion]_Check_Descriptions.csv. Only the named checks run; include "cdmTable", "cdmField" and "measureValueCompleteness" for the Not Applicable status to account for missing or empty tables and fields (a warning is given otherwise).</p></dd>
 
 
 <dt id="arg-checkseverity">checkSeverity<a class="anchor" aria-label="anchor" href="#arg-checkseverity"></a></dt>
@@ -282,7 +292,7 @@
 
 
 <dt id="arg-cohortdefinitionid">cohortDefinitionId<a class="anchor" aria-label="anchor" href="#arg-cohortdefinitionid"></a></dt>
-<dd><p>The cohort definition id for the cohort you wish to run the DQD on. The package assumes a standard OHDSI cohort table
+<dd><p>The cohort definition id (a single id) for the cohort you wish to run the DQD on. The package assumes a standard OHDSI cohort table
 with the fields cohort_definition_id and subject_id.</p></dd>
 
 
@@ -292,6 +302,17 @@ with the fields cohort_definition_id and subject_id.</p></dd>
 
 <dt id="arg-cohorttablename">cohortTableName<a class="anchor" aria-label="anchor" href="#arg-cohorttablename"></a></dt>
 <dd><p>The name of the cohort table. Defaults to `cohort`.</p></dd>
+
+
+<dt id="arg-cohortfiltertype">cohortFilterType<a class="anchor" aria-label="anchor" href="#arg-cohortfiltertype"></a></dt>
+<dd><p>How to filter records by cohort dates. Options are:
+- "PersonOnly": Filter only by person_id (no date filtering)
+- "PersonDate": Filter by person_id AND date columns within cohort period
+- "PersonDateTime": Filter by person_id AND record start/end datetimes against cohort_start_datetime / cohort_end_datetime;
+  records with a NULL start datetime are excluded. Falls back to the "PersonDate" comparison when the CDM table has no datetime columns (silently) or, with a warning, when the
+  cohort table's cohort_start_datetime / cohort_end_datetime are missing or not populated for every row of the cohort. With sqlOnly = TRUE the database is not
+  inspected and datetime comparisons are generated as requested.
+Default is "PersonOnly". Date filtering applies only to the concept-level plausibleUnitConceptIds, plausibleValueLow, plausibleValueHigh, numericStats and conceptStats checks; all other checks restrict to cohort persons only (as with "PersonOnly"). See the DqdForCohorts vignette.</p></dd>
 
 
 <dt id="arg-tablestoexclude">tablesToExclude<a class="anchor" aria-label="anchor" href="#arg-tablestoexclude"></a></dt>
@@ -313,6 +334,30 @@ with the fields cohort_definition_id and subject_id.</p></dd>
 <dt id="arg-conceptcheckthresholdloc">conceptCheckThresholdLoc<a class="anchor" aria-label="anchor" href="#arg-conceptcheckthresholdloc"></a></dt>
 <dd><p>The location of the threshold file for evaluating the concept checks. If not specified the default thresholds will be applied.</p></dd>
 
+
+<dt id="arg-computedrift">computeDrift<a class="anchor" aria-label="anchor" href="#arg-computedrift"></a></dt>
+<dd><p>Boolean to enable the temporal data-drift analysis on numeric checks. Emits per (concept, unit) and pooled bucket-by-unit rows containing PSI, Wasserstein-1, and JSD against both the first-regime baseline and the current-regime baseline; non-parametric PELT change-point segmentation on monthly medians via changepoint.np; and a Hampel-filter outlier flag on monthly means. Adds three CSVs alongside the existing numeric stats outputs. Default TRUE.</p></dd>
+
+
+<dt id="arg-minregimemonths">minRegimeMonths<a class="anchor" aria-label="anchor" href="#arg-minregimemonths"></a></dt>
+<dd><p>Minimum months required for a regime, enforced natively by changepoint.np during segmentation (minseglen). A whole number &gt;= 1. Default is 3.</p></dd>
+
+
+<dt id="arg-maxoriginpoolsize">maxOriginPoolSize<a class="anchor" aria-label="anchor" href="#arg-maxoriginpoolsize"></a></dt>
+<dd><p>Maximum number of values kept in each reference pool of the drift analysis: the origin (first-regime) pool and each current-regime pool. A larger pool is replaced by a reproducibly-seeded random subsample without replacement, drawn once per (concept, unit, pool) and used for every monthly comparison against that pool. Must be at least 1000; pass `Inf` to disable capping. Default is 500000.</p></dd>
+
+
+<dt id="arg-resume">resume<a class="anchor" aria-label="anchor" href="#arg-resume"></a></dt>
+<dd><p>Boolean controlling whether the Andromeda cache files of the numericStats and conceptStats checks are reused when present. TRUE (default) loads a check's cached query result instead of re-running its SQL. The cache is keyed only by file name, so delete the `.andromeda` files (or set FALSE) after changing the SQL, concept set, cohort, cohortFilterType or additionalSQLFilters.</p></dd>
+
+
+<dt id="arg-driftmemorybudgetmb">driftMemoryBudgetMB<a class="anchor" aria-label="anchor" href="#arg-driftmemorybudgetmb"></a></dt>
+<dd><p>Memory budget (in MB) that bounds the size of the per-month value lists built by the drift computation; months of very high-volume concepts are randomly subsampled to fit. The raw query result is already held in R memory when drift runs, so this limits drift's additional working set, not the total. Accepts `Inf` (default; no subsampling, so results do not depend on the machine), a numeric MB value (divided by `numThreads` for per-worker share), or `"auto"` (uses 25% of the free system memory detected at start-up, divided by `numThreads`, or Inf if detection fails, e.g. on Windows without wmic; results then depend on the memory available at run time). Subsamples are seeded per (concept, unit, month), so a given budget gives reproducible results. When subsampling occurs, per-concept summary rows record `subsampled_any`, `pct_obs_used`, `n_months_subsampled`, `subsample_cap_big_months`, and per-month rows record both `n_obs` (original) and `n_obs_used`.</p></dd>
+
+
+<dt id="arg-driftloglevel">driftLogLevel<a class="anchor" aria-label="anchor" href="#arg-driftloglevel"></a></dt>
+<dd><p>Verbosity of drift-computation log output. `"quiet"` emits only the per-concept summary line + abort reasons + errors (roughly 1 line per concept, plus 2 for the whole run). `"normal"` (default) also emits phase-level progress inside each concept (~10 lines per concept). `"verbose"` reserved for future per-call diagnostics.</p></dd>
+
 </dl></div>
     <div id="value">
     <h2>Value</h2>
@@ -331,7 +376,7 @@ with the fields cohort_definition_id and subject_id.</p></dd>
 </div>
 
 <div class="pkgdown">
-  <p></p><p>Site built with <a href="https://pkgdown.r-lib.org/" class="external-link">pkgdown</a> 2.1.2.</p>
+  <p></p><p>Site built with <a href="https://pkgdown.r-lib.org/" class="external-link">pkgdown</a> 2.2.1.</p>
 </div>
 
       </footer></div>

@@ -10,7 +10,7 @@
 \item{x}{A numeric vector.}
 
 \item{window_half}{Half-width of the rolling window (number of neighbours
-on each side). Effective window is `2 * window_half + 1`.}
+on each side, the position itself excluded).}
 
 \item{threshold}{Number of scaled-MAD units defining "outlier".}
 }

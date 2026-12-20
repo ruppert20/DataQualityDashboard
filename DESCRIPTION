@@ -26,7 +26,6 @@ Depends:
     DatabaseConnector (>= 6.0.0)
 Imports:
     Andromeda (>= 1.0.0),
-    DBI,
     magrittr,
     ParallelLogger,
     dplyr,

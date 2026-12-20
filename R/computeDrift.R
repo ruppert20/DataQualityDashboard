@@ -26,10 +26,10 @@
 #'     (2012) for PELT; Haynes, Fearnhead & Eckley (2017) for the
 #'     non-parametric cost.
 #'   * Origin baseline: the pooled raw values of the first regime (R1)
-#'     identified by the change-point detector. Because R1 is single-regime
-#'     by construction, the reference distribution used for all
-#'     `*_origin` comparisons is coherent (does not straddle a regime
-#'     boundary).
+#'     identified by the change-point detector, so the reference used for
+#'     all `*_origin` comparisons ends at the first detected change. (A
+#'     change detected a month or two late leaves the first month(s) after
+#'     the shift in R1.)
 #'   * Individual-month outlier flag: Hampel filter (Hampel 1974; Iglewicz &
 #'     Hoaglin 1993) applied to monthly means, with a rolling window of
 #'     `hampelWindowMonths` on each side and a threshold of `hampelThreshold`
@@ -44,8 +44,8 @@
 #'     month, because the Hampel filter and the segmentation run
 #'     independently.
 #'
-#' Per (concept, unit) group, emits three CSVs alongside the existing
-#' `_stats.csv` outputs:
+#' Emits one set of three CSVs per check (all its groups), alongside the
+#' existing `_stats.csv` outputs:
 #'   * `<baseFilePath>_drift_monthly.csv`   -- per (concept, unit, year_month)
 #'   * `<baseFilePath>_drift_summary.csv`   -- per (concept, unit)
 #'   * `<baseFilePath>_drift_histogram.csv` -- per (concept, unit, year_month, bin)
@@ -63,7 +63,8 @@
 #'                          columns measurement_concept_id, unit_concept_id,
 #'                          measurement_date, value_as_number. Months are taken
 #'                          from the (required) date column.
-#' @param baseFilePath      file path prefix (same convention as numeric_stats).
+#' @param baseFilePath      file path prefix (same convention as numeric_stats):
+#'                          `<outputFolder>/<conceptName>_<cdmTable>_numericStats[_unit<id>]`.
 #' @param bucketName        Label for the pooled rows, which are written with
 #'                          `measurement_concept_id = "<bucketName>_overall"`
 #'                          to match the numeric_stats roll-up rows. Defaults
@@ -75,10 +76,8 @@
 #'                          baseline has ties at the quantile breakpoints.
 #'                          Default 10.
 #' @param changepointPenalty Penalty rule passed to `changepoint.np::cpt.np`.
-#'                          Default "MBIC" (Modified BIC), which is
-#'                          conservative and preferred for data-quality use
-#'                          where false-positive regime detections are more
-#'                          costly than missing minor shifts.
+#'                          Default "MBIC" (Modified BIC; Zhang & Siegmund
+#'                          2007).
 #' @param driftPsiThreshold PSI threshold for the anomaly flag. Default 0.25.
 #' @param wassersteinAnomalyMultiplier Multiplier applied to the maximum
 #'                          Wasserstein-against-origin observed among the
@@ -87,14 +86,16 @@
 #'                          OR-flagged as an anomaly. Default 3.
 #' @param hampelWindowMonths Half-width (in months) of the rolling Hampel
 #'                          window used for single-month outlier detection.
-#'                          The effective window is
-#'                          `2 * hampelWindowMonths + 1`. Default 6.
+#'                          Each month is compared with up to
+#'                          `hampelWindowMonths` eligible months on each side
+#'                          (the month itself excluded). Default 6.
 #' @param hampelThreshold   Multiplier applied to the scaled rolling MAD
 #'                          (MAD * 1.4826) that defines an extreme month.
 #'                          Default 3.5, following Iglewicz & Hoaglin (1993).
 #' @param minRegimeMonths   Minimum duration (in months) for a regime,
 #'                          enforced natively by `changepoint.np::cpt.np`
-#'                          via `minseglen`. Default 3.
+#'                          via `minseglen`. No default here; whole number
+#'                          (executeDqChecks() passes its default of 3).
 #' @param maxOriginPoolSize Maximum number of values to keep in either the
 #'                          origin reference pool (used for `*_origin`
 #'                          Wasserstein / PSI / JSD comparisons) or a
@@ -123,6 +124,9 @@
 #'                          intermediate copies, Wasserstein sort buffers,
 #'                          and per-row data.frame overhead. Default 5.
 #'
+#' @param driftLogLevel     "quiet", "normal" (default) or "verbose" (currently
+#'                          the same as "normal"); see executeDqChecks().
+#'
 #' @return invisibly, a list with elements `monthly`, `summary`, `histogram`.
 #'
 #' @importFrom rlang .data
@@ -144,6 +148,17 @@
                           memoryBudgetBytes = Inf,
                           safetyFactor = 5,
                           driftLogLevel = "normal") {
+  # Whole-number settings: they are used as counts (and logged with %d)
+  isWhole <- function(x) is.numeric(x) && length(x) == 1 && !is.na(x) && x >= 1 && x == round(x)
+  if (!isWhole(minRegimeMonths)) stop("minRegimeMonths must be a whole number >= 1")
+  if (!isWhole(minMonthObs)) stop("minMonthObs must be a whole number >= 1")
+  if (!isWhole(nBins) || nBins < 2) stop("nBins must be a whole number >= 2")
+  if (!isWhole(hampelWindowMonths)) stop("hampelWindowMonths must be a whole number >= 1")
+  minRegimeMonths <- as.integer(minRegimeMonths)
+  minMonthObs <- as.integer(minMonthObs)
+  nBins <- as.integer(nBins)
+  hampelWindowMonths <- as.integer(hampelWindowMonths)
+
   log_level <- .driftLogLevelNum(driftLogLevel)
   # log-normal: fires at "normal" and "verbose" levels; suppressed at "quiet"
   logn <- if (log_level >= .DRIFT_LOG_NORMAL)
@@ -319,6 +334,11 @@
     summary = dplyr::bind_rows(c(summary_all, pool_summary)),
     histogram = dplyr::bind_rows(c(histogram_all, pool_histogram))
   )
+  # When every group was skipped, bind_rows() returns a 0-column frame; keep
+  # the documented (empty) schema so the CSVs still carry their headers
+  for (k in names(outputs)) {
+    if (nrow(outputs[[k]]) == 0) outputs[[k]] <- emptyOutputs[[k]]
+  }
 
   .writeDriftCsvs(outputs, baseFilePath)
   loga(sprintf(
@@ -355,7 +375,7 @@
 #' @param cid `measurement_concept_id` label for the emitted rows. For a
 #'   pooled group this is `"<bucketName>_overall"`.
 #' @param uid `unit_concept_id` label for the emitted rows.
-#' @param minMonthObs,nBins,changepointPenalty,driftPsiThreshold,wassersteinAnomalyMultiplier,hampelWindowMonths,hampelThreshold,minRegimeMonths,memoryBudgetBytes,safetyFactor,driftLogLevel
+#' @param minMonthObs,nBins,changepointPenalty,driftPsiThreshold,wassersteinAnomalyMultiplier,hampelWindowMonths,hampelThreshold,minRegimeMonths,maxOriginPoolSize,memoryBudgetBytes,safetyFactor,driftLogLevel
 #'   See `.computeDrift`.
 #'
 #' @return List with elements `monthly`, `summary`, `histogram`, or NULL if
@@ -380,6 +400,12 @@
   loga <- function(msg) ParallelLogger::logInfo(msg)
 
   if (nrow(grp) == 0) return(NULL)
+
+  # Canonical row order (month, then value) so the seeded subsamples below,
+  # and the origin / regime pools built from the monthly value lists, depend
+  # only on the data and not on the order the database returned the rows
+  # (the query has no ORDER BY).
+  grp <- grp[order(grp$year_month, grp$value_as_number), , drop = FALSE]
 
   # Consistent prefix so operators can `grep '\[drift/CID]'` in a large log
   # file to trace one concept, or `grep '\[drift]'` for all drift activity.
@@ -415,7 +441,7 @@
     big_cap <- max(per_month_cap[big_month_mask])
     loga(sprintf(
       paste("Drift subsampling concept=%s unit=%s: %d/%d months capped at",
-            "%d obs (budget %.0f MB, safety factor %d, small months",
+            "%d obs (budget %.0f MB, safety factor %g, small months",
             "kept intact)"),
       as.character(cid), as.character(uid),
       sum(big_month_mask), n_months,
@@ -580,9 +606,9 @@
   # ---- Origin baseline: pooled values of the first regime -------------------
   # The origin baseline is the pooled raw values of the first regime the
   # change-point detector identified. Using R1 (rather than a fixed-length
-  # calendar window) ensures the reference distribution used by all
-  # `*_origin` comparisons is single-regime by construction and therefore
-  # never straddles a segmentation boundary.
+  # calendar window) ends the reference used by all `*_origin` comparisons
+  # at the first detected change (a change detected late leaves the first
+  # month(s) after the shift in R1).
   r1_idx <- which(monthly$regime_id == 1L & !monthly$insufficient_data)
   origin_months <- monthly$year_month[r1_idx]
   origin_values <- unlist(monthly$values[r1_idx], use.names = FALSE)
@@ -903,6 +929,15 @@
     v <- unlist(monthly$values[rr], use.names = FALSE)
     v[!is.na(v)]
   } else numeric(0)
+  # Cap the current-regime pool like the origin pool (same size limit, own
+  # seed) so both dip tests run on comparably sized, reproducible samples
+  if (is.finite(maxOriginPoolSize) && length(current_regime_values) > maxOriginPoolSize) {
+    current_regime_values <- .withSeed(
+      .seedFromString(paste(as.character(cid), as.character(uid),
+                            as.integer(maxOriginPoolSize), "dip-current", sep = "|")),
+      sample(current_regime_values, size = as.integer(maxOriginPoolSize), replace = FALSE)
+    )
+  }
   dip_orig <- .dipTest(origin_values, ctx = tag, which = "origin")
   dip_curr <- .dipTest(current_regime_values,
                         ctx = tag, which = "current-regime")
@@ -1077,9 +1112,10 @@
 
 
 # Log-level dispatcher. Numeric levels: 1 = quiet, 2 = normal, 3 = verbose.
-# .driftForGroup / .computeDrift accept driftLogLevel as an integer and gate
-# each ParallelLogger::logInfo call by threshold. Errors and warnings always
-# emit regardless of level — those go through logWarn/logError.
+# .driftForGroup / .computeDrift accept driftLogLevel as a level name or an
+# integer and gate the phase-level ParallelLogger::logInfo calls by it.
+# Errors and warnings always emit regardless of level (logWarn/logError).
+# No call site currently uses the verbose level.
 .DRIFT_LOG_QUIET   <- 1L
 .DRIFT_LOG_NORMAL  <- 2L
 .DRIFT_LOG_VERBOSE <- 3L
@@ -1381,7 +1417,7 @@
 #'
 #' @param x A numeric vector.
 #' @param window_half Half-width of the rolling window (number of neighbours
-#'                    on each side). Effective window is `2 * window_half + 1`.
+#'                    on each side, the position itself excluded).
 #' @param threshold Number of scaled-MAD units defining "outlier".
 #'
 #' @return Logical vector of the same length as `x`.
@@ -1492,7 +1528,7 @@
 #' `monotonic_trend` and `step_change` labels because they specify the kind of
 #' shift, which drives visualization choice in the dashboard.
 #'
-#' @param f  Named list of numeric features from `.driftForGroup()` —
+#' @param f  Named list of numeric features from `.driftForGroup()` -
 #'           max_psi_origin, max_psi_current, driftPsiThreshold, n_regimes,
 #'           min/max_regime_length_months, n_anomalous_months,
 #'           delta_mean/sd/p5/p95_pct, trend_tau_mean, trend_pvalue_mean,
@@ -1561,9 +1597,10 @@
 
   if (two_regime_step) tags <- c(tags, "step_change")
 
-  # Precedence: distributional patterns first (they specify the KIND of shift
-  # → drives graph choice), then distinctive temporal patterns, then generic
-  # temporal signals, then fallback.
+  # Precedence: bimodality, then the distinctive seasonal / transient
+  # patterns, then the shape labels (scale, tail, location: they specify the
+  # kind of shift, which drives graph choice), then the generic trend and
+  # step labels, then the gradual_drift fallback.
   precedence <- c("bimodal_change",
                   "seasonal",
                   "transient_anomalies",

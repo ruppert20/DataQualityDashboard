@@ -31,7 +31,11 @@ importFrom(readr,
 )
 importFrom(rlang,.data)
 importFrom(stats,
+  mad,
+  median,
   na.omit,
+  quantile,
+  sd,
   setNames
 )
 importFrom(stringr,
@@ -44,5 +48,6 @@ importFrom(utils,
   install.packages,
   menu,
   packageVersion,
+  write.csv,
   write.table
 )

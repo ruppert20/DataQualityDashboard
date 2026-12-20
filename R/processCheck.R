@@ -85,7 +85,8 @@ calculate_mode <- function(x) {
 #' File stem of a stats check's cache and CSV outputs
 #'
 #' "<conceptName>_<cdmTable>_<checkName>", plus "_unit<id>" when the row
-#' filters on a unit.
+#' filters on a unit (digits only; a list such as "8840, 8876" becomes
+#' "_unit8840_8876").
 #'
 #' @param conceptName   The conceptName of the check row
 #' @param cdmTableName  The cdmTableName of the check row
@@ -99,7 +100,8 @@ calculate_mode <- function(x) {
   stem <- paste(.statsBucketName(conceptName, cdmTableName), checkName, sep = "_")
   unit <- .statsUnitFilter(unitConceptId)
   if (!is.na(unit)) {
-    stem <- paste0(stem, "_unit", .normalizeName(unit))
+    unitPart <- gsub("^_+|_+$", "", gsub("[^0-9]+", "_", unit))
+    stem <- paste0(stem, "_unit", if (nzchar(unitPart)) unitPart else "other")
   }
   stem
 }
@@ -107,8 +109,9 @@ calculate_mode <- function(x) {
 #' Stop if two stats-check rows would write to the same files
 #'
 #' numericStats / conceptStats rows are cached and written under
-#' `.statsFileStem()`. Two rows with the same (normalized) conceptName, table
-#' and unit filter would otherwise reuse each other's Andromeda cache and
+#' `.statsFileStem()`. Two rows with the same (normalized, case-insensitive)
+#' conceptName, table and unit filter would otherwise reuse each other's
+#' Andromeda cache and
 #' overwrite each other's CSVs, so they are reported before any query runs.
 #'
 #' @param checkDescriptionsDf The check descriptions selected for this run
@@ -131,8 +134,12 @@ calculate_mode <- function(x) {
     stems <- vapply(seq_len(nrow(rows)), function(j) {
       .statsFileStem(rows$conceptName[j], rows$cdmTableName[j], desc$checkName, rows$unitConceptId[j])
     }, character(1))
-    for (stem in unique(stems[duplicated(stems)])) {
-      hits <- which(stems == stem)
+    # Compared case-insensitively: on macOS and Windows file names ignore
+    # case, so "HR_..." and "hr_..." would be the same files
+    keys <- tolower(stems)
+    for (key in unique(keys[duplicated(keys)])) {
+      hits <- which(keys == key)
+      stem <- stems[hits[1]]
       problems <- c(problems, sprintf(
         "  %s: conceptName %s", stem,
         paste(sprintf("'%s' (%s, unit %s)", rows$conceptName[hits], rows$cdmTableName[hits],
@@ -143,10 +150,25 @@ calculate_mode <- function(x) {
   if (length(problems) > 0) {
     stop(paste(c(
       "These numericStats/conceptStats rows of the concept-level threshold file would write to the same output files.",
-      "Give each a distinct conceptName (names are compared after replacing characters other than letters, digits and _ with _):",
+      "Give each a distinct conceptName (names are compared ignoring case, after replacing characters other than letters, digits and _ with _):",
       problems), collapse = "\n"))
   }
   invisible(TRUE)
+}
+
+#' Percentage rounded to 2 decimals, NA when the denominator is 0 or missing
+#'
+#' @param numerator   Count of persons or visits with a record
+#' @param denominator Persons or visits in VISIT_OCCURRENCE for the population
+#'
+#' @return The percentage, or NA
+#'
+#' @keywords internal
+.pct <- function(numerator, denominator) {
+  if (length(denominator) == 0 || is.na(denominator) || denominator == 0) {
+    return(NA_real_)
+  }
+  round(numerator / denominator * 100, 2)
 }
 
 #' Concept ids as plain-integer strings
@@ -215,14 +237,17 @@ calculate_mode <- function(x) {
 #' @param outputFolder              The folder to output logs and SQL files to.
 #' @param patEncSql                 The SQL for patient and encounter statistics
 #' @param cdmVersion                The CDM version (e.g., "5.3", "5.4")
-#' @param resume                    If TRUE and a per-check Andromeda cache file already exists at `<baseFilePath>.andromeda`, load it and skip re-running the SQL query. If FALSE, or if no cache file is present, run the query and (re)write the cache. Cached Andromeda files are keyed only by file name (`<conceptName>_<cdmTable>_<checkName>`); after changing the SQL, concept set, cohort or filters of a check, delete the corresponding `.andromeda` file to avoid loading stale results.
+#' @param resume                    If TRUE and a per-check Andromeda cache file already exists at `<baseFilePath>.andromeda`, load it and skip re-running the SQL query. If FALSE, or if no cache file is present, run the query and (re)write the cache. Cached Andromeda files are keyed only by file name (`<conceptName>_<cdmTable>_<checkName>[_unit<id>]`); after changing the SQL, concept set, cohort or filters of a check, delete the corresponding `.andromeda` file to avoid loading stale results.
 #' @param computeDrift              Whether to run the temporal drift extension on numeric checks. Default TRUE.
 #' @param minRegimeMonths           Minimum months required for a regime, enforced natively by changepoint.np during segmentation (minseglen). Default 3.
-#' @param maxOriginPoolSize         Maximum size of the origin reference pool for Wasserstein / PSI / JSD comparisons; see `.computeDrift` for details. Default 500000.
+#' @param maxOriginPoolSize         Maximum size of the origin and current-regime reference pools of the drift analysis; see `.computeDrift` for details. Default 500000.
 #' @param driftMemoryBudgetBytes    Per-worker memory budget (in bytes) used to decide when to subsample large months.
 #' @param driftLogLevel             Verbosity of drift-computation log output: "quiet" (concept summary + errors only), "normal" (default; all phase logs), or "verbose".
 #'
 #' @return A dataframe containing the check results
+#'
+#' @importFrom stats mad median quantile sd
+#' @importFrom utils write.csv
 #'
 #' @keywords internal
 .processCheck <- function(connection,
@@ -279,6 +304,15 @@ calculate_mode <- function(x) {
                                                     errorReportFile = errorReportFile,
                                                     snakeCaseToCamelCase = TRUE
       )
+        personsDenominator <- as.numeric(patEncResult$persons[1])
+        visitsDenominator <- as.numeric(patEncResult$encounters[1])
+        if (isTRUE(personsDenominator == 0) || isTRUE(visitsDenominator == 0)) {
+          ParallelLogger::logWarn(sprintf(paste(
+            "[Check: %s] [CDM Table: %s] VISIT_OCCURRENCE gives %s persons and %s visits for this",
+            "check's population; percent_patients / percent_visits are written as NA.",
+            "In PersonDateTime mode, visits with a NULL visit_start_datetime are excluded."),
+            checkDescription$checkName, check["cdmTableName"], personsDenominator, visitsDenominator))
+        }
 
         # check_name (normalized "<conceptName>_<cdmTable>") labels the pooled
         # "<check_name>_overall" rows in the outputs; file_stem additionally
@@ -403,8 +437,8 @@ calculate_mode <- function(x) {
                               number_of_measurements = dplyr::n(),
                               number_of_patients = dplyr::n_distinct(person_id),
                               number_of_visits = dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE),
-                              percent_patients = round(dplyr::n_distinct(person_id) / patEncResult$persons[1] * 100, 2),
-                              percent_visits = round(dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE) / patEncResult$encounters[1] * 100, 2),
+                              percent_patients = .pct(dplyr::n_distinct(person_id), personsDenominator),
+                              percent_visits = .pct(dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE), visitsDenominator),
                               percent_missing = round(sum(is.na(value_as_number)) / dplyr::n() * 100, 2),
                               min_date = min(measurement_date),
                               max_date = max(measurement_date)
@@ -425,8 +459,8 @@ calculate_mode <- function(x) {
                               number_of_measurements = dplyr::n(),
                               number_of_patients = dplyr::n_distinct(person_id),
                               number_of_visits = dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE),
-                              percent_patients = round(dplyr::n_distinct(person_id) / patEncResult$persons[1] * 100, 2),
-                              percent_visits = round(dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE) / patEncResult$encounters[1] * 100, 2),
+                              percent_patients = .pct(dplyr::n_distinct(person_id), personsDenominator),
+                              percent_visits = .pct(dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE), visitsDenominator),
                               percent_missing = round(sum(is.na(value_as_number)) / dplyr::n() * 100, 2),
                               min_date = min(measurement_date),
                               max_date = max(measurement_date)
@@ -441,8 +475,8 @@ calculate_mode <- function(x) {
                               number_of_measurements = dplyr::n(),
                               number_of_patients = dplyr::n_distinct(person_id),
                               number_of_visits = dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE),
-                              percent_patients = round(dplyr::n_distinct(person_id) / patEncResult$persons[1] * 100, 2),
-                              percent_visits = round(dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE) / patEncResult$encounters[1] * 100, 2),
+                              percent_patients = .pct(dplyr::n_distinct(person_id), personsDenominator),
+                              percent_visits = .pct(dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE), visitsDenominator),
                               min_date = min(measurement_date),
                               max_date = max(measurement_date)
                             ) %>% dplyr::ungroup() %>% dplyr::mutate(percent_missing = NA), qData %>%
@@ -450,8 +484,8 @@ calculate_mode <- function(x) {
                               number_of_measurements = dplyr::n(),
                               number_of_patients = dplyr::n_distinct(person_id),
                               number_of_visits = dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE),
-                              percent_patients = round(dplyr::n_distinct(person_id) / patEncResult$persons[1] * 100, 2),
-                              percent_visits = round(dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE) / patEncResult$encounters[1] * 100, 2),
+                              percent_patients = .pct(dplyr::n_distinct(person_id), personsDenominator),
+                              percent_visits = .pct(dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE), visitsDenominator),
                               percent_missing = round(sum(is.na(value_as_concept_id)) / dplyr::n() * 100, 2),
                               min_date = min(measurement_date),
                               max_date = max(measurement_date)
@@ -515,8 +549,8 @@ calculate_mode <- function(x) {
                               number_of_measurements = dplyr::n(),
                               number_of_patients = dplyr::n_distinct(person_id),
                               number_of_visits = dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE),
-                              percent_patients = round(dplyr::n_distinct(person_id) / patEncResult$persons[1] * 100, 2),
-                              percent_visits = round(dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE) / patEncResult$encounters[1] * 100, 2),
+                              percent_patients = .pct(dplyr::n_distinct(person_id), personsDenominator),
+                              percent_visits = .pct(dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE), visitsDenominator),
                               min_date = min(measurement_date),
                               max_date = max(measurement_date)
                             ) %>% dplyr::ungroup(), qData %>%
@@ -524,8 +558,8 @@ calculate_mode <- function(x) {
                               number_of_measurements = dplyr::n(),
                               number_of_patients = dplyr::n_distinct(person_id),
                               number_of_visits = dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE),
-                              percent_patients = round(dplyr::n_distinct(person_id) / patEncResult$persons[1] * 100, 2),
-                              percent_visits = round(dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE) / patEncResult$encounters[1] * 100, 2),
+                              percent_patients = .pct(dplyr::n_distinct(person_id), personsDenominator),
+                              percent_visits = .pct(dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE), visitsDenominator),
                               min_date = min(measurement_date),
                               max_date = max(measurement_date)
                             ) %>%
@@ -669,3 +703,11 @@ calculate_mode <- function(x) {
     }
   )
 }
+
+# Column names used unquoted in the dplyr pipelines of .processCheck (data
+# masking); declared so R CMD check does not report them as undefined globals.
+utils::globalVariables(c(
+  "measurement_concept_id", "unit_concept_id", "value_as_number", "value_as_concept_id",
+  "person_id", "visit_occurrence_id", "measurement_date", "year", "month",
+  "n_val", "sum_x", "sum_xx", "num_meas", "standard_deviation"
+))

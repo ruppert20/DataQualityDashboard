@@ -28,7 +28,8 @@ columns measurement_concept_id, unit_concept_id,
 measurement_date, value_as_number. Months are taken
 from the (required) date column.}
 
-\item{baseFilePath}{file path prefix (same convention as numeric_stats).}
+\item{baseFilePath}{file path prefix (same convention as numeric_stats):
+`<outputFolder>/<conceptName>_<cdmTable>_numericStats[_unit<id>]`.}
 
 \item{bucketName}{Label for the pooled rows, which are written with
 `measurement_concept_id = "<bucketName>_overall"`
@@ -44,10 +45,8 @@ baseline has ties at the quantile breakpoints.
 Default 10.}
 
 \item{changepointPenalty}{Penalty rule passed to `changepoint.np::cpt.np`.
-Default "MBIC" (Modified BIC), which is
-conservative and preferred for data-quality use
-where false-positive regime detections are more
-costly than missing minor shifts.}
+Default "MBIC" (Modified BIC; Zhang & Siegmund
+2007).}
 
 \item{driftPsiThreshold}{PSI threshold for the anomaly flag. Default 0.25.}
 
@@ -59,8 +58,9 @@ OR-flagged as an anomaly. Default 3.}
 
 \item{hampelWindowMonths}{Half-width (in months) of the rolling Hampel
 window used for single-month outlier detection.
-The effective window is
-`2 * hampelWindowMonths + 1`. Default 6.}
+Each month is compared with up to
+`hampelWindowMonths` eligible months on each side
+(the month itself excluded). Default 6.}
 
 \item{hampelThreshold}{Multiplier applied to the scaled rolling MAD
 (MAD * 1.4826) that defines an extreme month.
@@ -68,7 +68,8 @@ Default 3.5, following Iglewicz & Hoaglin (1993).}
 
 \item{minRegimeMonths}{Minimum duration (in months) for a regime,
 enforced natively by `changepoint.np::cpt.np`
-via `minseglen`. Default 3.}
+via `minseglen`. No default here; whole number
+(executeDqChecks() passes its default of 3).}
 
 \item{maxOriginPoolSize}{Maximum number of values to keep in either the
 origin reference pool (used for `*_origin`
@@ -99,6 +100,9 @@ subsampling.}
 byte-per-value figure to account for dplyr
 intermediate copies, Wasserstein sort buffers,
 and per-row data.frame overhead. Default 5.}
+
+\item{driftLogLevel}{"quiet", "normal" (default) or "verbose" (currently
+the same as "normal"); see executeDqChecks().}
 }
 \value{
 invisibly, a list with elements `monthly`, `summary`, `histogram`.
@@ -121,10 +125,10 @@ Detection pipeline:
     (2012) for PELT; Haynes, Fearnhead & Eckley (2017) for the
     non-parametric cost.
   * Origin baseline: the pooled raw values of the first regime (R1)
-    identified by the change-point detector. Because R1 is single-regime
-    by construction, the reference distribution used for all
-    `*_origin` comparisons is coherent (does not straddle a regime
-    boundary).
+    identified by the change-point detector, so the reference used for
+    all `*_origin` comparisons ends at the first detected change. (A
+    change detected a month or two late leaves the first month(s) after
+    the shift in R1.)
   * Individual-month outlier flag: Hampel filter (Hampel 1974; Iglewicz &
     Hoaglin 1993) applied to monthly means, with a rolling window of
     `hampelWindowMonths` on each side and a threshold of `hampelThreshold`
@@ -139,8 +143,8 @@ Detection pipeline:
     month, because the Hampel filter and the segmentation run
     independently.
 
-Per (concept, unit) group, emits three CSVs alongside the existing
-`_stats.csv` outputs:
+Emits one set of three CSVs per check (all its groups), alongside the
+existing `_stats.csv` outputs:
   * `<baseFilePath>_drift_monthly.csv`   -- per (concept, unit, year_month)
   * `<baseFilePath>_drift_summary.csv`   -- per (concept, unit)
   * `<baseFilePath>_drift_histogram.csv` -- per (concept, unit, year_month, bin)

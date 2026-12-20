@@ -38,7 +38,7 @@
 #' @param sqlOnly                   Should the SQLs be executed (FALSE) or just returned (TRUE)?
 #' @param computeDrift              Whether to compute data drift metrics for numeric checks. Default TRUE.
 #' @param minRegimeMonths           Minimum months required for a regime, enforced natively by changepoint.np during segmentation (minseglen). Default 3.
-#' @param maxOriginPoolSize         Maximum size of the origin reference pool for Wasserstein / PSI / JSD comparisons. When the first regime holds more values, a reproducibly-seeded random subsample is drawn once per (concept, unit) group. Pass `Inf` to disable capping. Default 500000.
+#' @param maxOriginPoolSize         Maximum size of the origin and current-regime reference pools of the drift analysis. A larger pool is replaced by a reproducibly-seeded random subsample. Pass `Inf` to disable capping. Default 500000.
 #' @param resume                    Whether to resume from existing Andromeda cache files. Default TRUE.
 #' @param driftMemoryBudgetBytes    Per-worker memory budget (bytes) for drift subsampling.
 #' @param driftLogLevel             Verbosity of drift-computation log output ("quiet", "normal", or "verbose").
@@ -94,14 +94,14 @@
   )
   checks <- eval(parse(text = filterExpression))
 
-  if (length(cohortDefinitionId > 0)) {
-    cohort <- TRUE
-  } else {
-    cohort <- FALSE
-  }
+  cohort <- length(cohortDefinitionId) > 0
 
   if (nrow(checks) > 0) {
     dfs <- apply(X = checks, MARGIN = 1, function(check) {
+      # apply() turns the row into text with format(), which pads numbers to a
+      # common width (e.g. "   -1", "  3004249"). Trim so values compare and
+      # render exactly (e.g. the '-1' unit conditionals in the SQL templates).
+      check <- trimws(check)
       columns <- lapply(names(check), function(c) {
         setNames(check[c], c)
       })
@@ -110,6 +110,30 @@
       tableName <- check["cdmTableName"]
       dateColConfig <- .getDateColumns(tableName, cdmVersion)
       cohortCols <- .getCohortFilterColumns(dateColConfig, cohortFilterType, cohortHasDatetime)
+
+      # The stats checks always select the table's date column, and the
+      # concept plausibility checks use it for PersonDate / PersonDateTime
+      # cohort filtering: without a Date_Columns.csv entry the SQL would be
+      # invalid, so report a clear error for this check instead
+      usesDateColumns <- checkDescription$sqlFile %in% c("numeric_stats.sql", "concept_stats.sql") ||
+        (cohort && cohortFilterType != "PersonOnly" &&
+          checkDescription$sqlFile %in% c("concept_plausible_value_low.sql", "concept_plausible_value_high.sql",
+                                          "concept_plausible_unit_concept_ids.sql"))
+      if (usesDateColumns && is.na(dateColConfig$dateColumn)) {
+        msg <- sprintf(
+          "Table %s is not listed in OMOP_CDMv%s_Date_Columns.csv, which %s needs for its date columns",
+          tableName, cdmVersion, checkDescription$checkName)
+        ParallelLogger::logError(msg)
+        if (sqlOnly) {
+          return(data.frame())
+        }
+        return(.recordResult(check = check, checkDescription = checkDescription, sql = "", error = msg))
+      }
+
+      # Decided here rather than in the SQL conditional, so SqlRender never
+      # has to parse the filter text (which may contain &, ==, parentheses)
+      additionalFilter <- if ("additionalSQLFilters" %in% names(check)) check[["additionalSQLFilters"]] else NA
+      hasAdditionalSQLFilters <- !is.na(additionalFilter) && nzchar(additionalFilter) && additionalFilter != "NA"
 
       params <- c(
         list(dbms = connectionDetails$dbms),
@@ -129,6 +153,7 @@
         list(endDateColumn = ifelse(is.na(dateColConfig$endDateColumn), "", dateColConfig$endDateColumn)),
         list(endDatetimeColumn = ifelse(is.na(dateColConfig$endDatetimeColumn), "", dateColConfig$endDatetimeColumn)),
         cohortCols,
+        list(hasAdditionalSQLFilters = hasAdditionalSQLFilters),
         unlist(columns, recursive = FALSE)
       )
 

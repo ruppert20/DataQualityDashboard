@@ -32,7 +32,7 @@
       </button>
       <span class="navbar-brand">
         <a class="navbar-link" href="../index.html">DataQualityDashboard</a>
-        <span class="version label label-default" data-toggle="tooltip" data-placement="bottom" title="">2.8.3</span>
+        <span class="version label label-default" data-toggle="tooltip" data-placement="bottom" title="">2.9.0</span>
       </span>
     </div>
 
@@ -68,6 +68,9 @@
     </li>
     <li>
       <a href="../articles/DqdForCohorts.html">DQD for Cohorts</a>
+    </li>
+    <li>
+      <a href="../articles/DataDrift.html">Temporal Data Drift Analysis</a>
     </li>
     <li>
       <a href="../articles/SqlOnly.html">SQL-only Mode</a>
@@ -164,7 +167,7 @@
       </ul>
 <ul class="nav navbar-nav navbar-right">
 <li>
-  <a href="https://ohdsi.github.io/Hades" class="external-link"><img src='https://ohdsi.github.io/Hades/images/hadesMini.png' width=80 height=17 style='vertical-align: top;'></a>
+  <a href="https://ohdsi.github.io/Hades" class="external-link">hadesLogo</a>
 </li>
 <li>
   <a href="https://github.com/OHDSI/DataQualityDashboard/" class="external-link">
@@ -189,7 +192,7 @@
                         <h4 data-toc-skip class="author">Clair
 Blacketer</h4>
             
-            <h4 data-toc-skip class="date">2025-12-26</h4>
+            <h4 data-toc-skip class="date">2026-12-20</h4>
       
       <small class="dont-index">Source: <a href="https://github.com/OHDSI/DataQualityDashboard/blob/HEAD/vignettes/DataQualityDashboard.rmd" class="external-link"><code>vignettes/DataQualityDashboard.rmd</code></a></small>
       <div class="hidden name"><code>DataQualityDashboard.rmd</code></div>
@@ -203,7 +206,7 @@ Blacketer</h4>
 </h2>
 <div class="sourceCode" id="cb1"><pre class="downlit sourceCode r">
 <code class="sourceCode R"><span><span class="fu"><a href="https://rdrr.io/r/utils/install.packages.html" class="external-link">install.packages</a></span><span class="op">(</span><span class="st">"remotes"</span><span class="op">)</span></span>
-<span><span class="fu">remotes</span><span class="fu">::</span><span class="fu"><a href="https://remotes.r-lib.org/reference/install_github.html" class="external-link">install_github</a></span><span class="op">(</span><span class="st">"OHDSI/DataQualityDashboard"</span><span class="op">)</span></span></code></pre></div>
+<span><span class="fu">remotes</span><span class="fu">::</span><span class="fu">install_github</span><span class="op">(</span><span class="st">"OHDSI/DataQualityDashboard"</span><span class="op">)</span></span></code></pre></div>
 </div>
 <div class="section level2">
 <h2 id="note">Note<a class="anchor" aria-label="anchor" href="#note"></a>
@@ -290,7 +293,7 @@ prior to running the DQD.</p>
 <span><span class="va">checkNames</span> <span class="op">&lt;-</span> <span class="fu"><a href="https://rdrr.io/r/base/c.html" class="external-link">c</a></span><span class="op">(</span><span class="op">)</span> <span class="co"># Names can be found in inst/csv/OMOP_CDM_v5.3_Check_Descriptions.csv</span></span>
 <span></span>
 <span><span class="co"># which DQ severity levels to run? ----------------------------</span></span>
-<span><span class="va">checkSeverity</span> <span class="op">&lt;-</span> <span class="fu"><a href="https://rdrr.io/r/base/c.html" class="external-link">c</a></span><span class="op">(</span><span class="st">"fatal"</span>, <span class="st">"convention"</span>, <span class="st">"characterization"</span><span class="op">)</span> </span>
+<span><span class="va">checkSeverity</span> <span class="op">&lt;-</span> <span class="fu"><a href="https://rdrr.io/r/base/c.html" class="external-link">c</a></span><span class="op">(</span><span class="st">"fatal"</span>, <span class="st">"convention"</span>, <span class="st">"characterization"</span><span class="op">)</span></span>
 <span></span>
 <span><span class="co"># want to EXCLUDE a pre-specified list of checks? run the following code:</span></span>
 <span><span class="co">#</span></span>
@@ -303,14 +306,25 @@ prior to running the DQD.</p>
 <span><span class="co"># which CDM tables to exclude? ------------------------------------</span></span>
 <span><span class="va">tablesToExclude</span> <span class="op">&lt;-</span> <span class="fu"><a href="https://rdrr.io/r/base/c.html" class="external-link">c</a></span><span class="op">(</span><span class="st">"CONCEPT"</span>, <span class="st">"VOCABULARY"</span>, <span class="st">"CONCEPT_ANCESTOR"</span>, <span class="st">"CONCEPT_RELATIONSHIP"</span>, <span class="st">"CONCEPT_CLASS"</span>, <span class="st">"CONCEPT_SYNONYM"</span>, <span class="st">"RELATIONSHIP"</span>, <span class="st">"DOMAIN"</span><span class="op">)</span> <span class="co"># list of CDM table names to skip evaluating checks against; by default DQD excludes the vocab tables</span></span>
 <span></span>
+<span><span class="co"># (OPTIONAL) cohort-based DQD settings ----------------------------------------------------------------</span></span>
+<span><span class="va">cohortDefinitionId</span> <span class="op">&lt;-</span> <span class="fu"><a href="https://rdrr.io/r/base/c.html" class="external-link">c</a></span><span class="op">(</span><span class="op">)</span> <span class="co"># set to a cohort ID to restrict DQD to a specific cohort</span></span>
+<span><span class="va">cohortDatabaseSchema</span> <span class="op">&lt;-</span> <span class="va">resultsDatabaseSchema</span> <span class="co"># schema containing the cohort table</span></span>
+<span><span class="va">cohortTableName</span> <span class="op">&lt;-</span> <span class="st">"cohort"</span> <span class="co"># name of the cohort table</span></span>
+<span><span class="va">cohortFilterType</span> <span class="op">&lt;-</span> <span class="st">"PersonOnly"</span> <span class="co"># options: "PersonOnly", "PersonDate", "PersonDateTime"</span></span>
+<span><span class="co"># "PersonOnly" = filter by person_id only (default)</span></span>
+<span><span class="co"># "PersonDate" = filter by person_id AND date overlap with cohort period</span></span>
+<span><span class="co"># "PersonDateTime" = filter by person_id AND datetime overlap with cohort period</span></span>
+<span><span class="co"># Date filtering applies to the plausibleUnitConceptIds, plausibleValueLow/High, numericStats and</span></span>
+<span><span class="co"># conceptStats checks only; other checks restrict to cohort persons (see the DqdForCohorts vignette)</span></span>
+<span></span>
 <span><span class="co"># run the job --------------------------------------------------------------------------------------</span></span>
-<span><span class="fu">DataQualityDashboard</span><span class="fu">::</span><span class="fu"><a href="../reference/executeDqChecks.html">executeDqChecks</a></span><span class="op">(</span>connectionDetails <span class="op">=</span> <span class="va">connectionDetails</span>, </span>
-<span>                            cdmDatabaseSchema <span class="op">=</span> <span class="va">cdmDatabaseSchema</span>, </span>
+<span><span class="fu">DataQualityDashboard</span><span class="fu">::</span><span class="fu"><a href="../reference/executeDqChecks.html">executeDqChecks</a></span><span class="op">(</span>connectionDetails <span class="op">=</span> <span class="va">connectionDetails</span>,</span>
+<span>                            cdmDatabaseSchema <span class="op">=</span> <span class="va">cdmDatabaseSchema</span>,</span>
 <span>                            resultsDatabaseSchema <span class="op">=</span> <span class="va">resultsDatabaseSchema</span>,</span>
-<span>                            cdmSourceName <span class="op">=</span> <span class="va">cdmSourceName</span>, </span>
+<span>                            cdmSourceName <span class="op">=</span> <span class="va">cdmSourceName</span>,</span>
 <span>                            cdmVersion <span class="op">=</span> <span class="va">cdmVersion</span>,</span>
 <span>                            numThreads <span class="op">=</span> <span class="va">numThreads</span>,</span>
-<span>                            sqlOnly <span class="op">=</span> <span class="va">sqlOnly</span>, </span>
+<span>                            sqlOnly <span class="op">=</span> <span class="va">sqlOnly</span>,</span>
 <span>                            sqlOnlyUnionCount <span class="op">=</span> <span class="va">sqlOnlyUnionCount</span>,</span>
 <span>                            sqlOnlyIncrementalInsert <span class="op">=</span> <span class="va">sqlOnlyIncrementalInsert</span>,</span>
 <span>                            outputFolder <span class="op">=</span> <span class="va">outputFolder</span>,</span>
@@ -320,12 +334,16 @@ prior to running the DQD.</p>
 <span>                            writeToCsv <span class="op">=</span> <span class="va">writeToCsv</span>,</span>
 <span>                            csvFile <span class="op">=</span> <span class="va">csvFile</span>,</span>
 <span>                            checkLevels <span class="op">=</span> <span class="va">checkLevels</span>,</span>
-<span>                checkSeverity <span class="op">=</span> <span class="va">checkSeverity</span>,</span>
+<span>                            checkSeverity <span class="op">=</span> <span class="va">checkSeverity</span>,</span>
+<span>                            cohortDefinitionId <span class="op">=</span> <span class="va">cohortDefinitionId</span>,</span>
+<span>                            cohortDatabaseSchema <span class="op">=</span> <span class="va">cohortDatabaseSchema</span>,</span>
+<span>                            cohortTableName <span class="op">=</span> <span class="va">cohortTableName</span>,</span>
+<span>                            cohortFilterType <span class="op">=</span> <span class="va">cohortFilterType</span>,</span>
 <span>                            tablesToExclude <span class="op">=</span> <span class="va">tablesToExclude</span>,</span>
 <span>                            checkNames <span class="op">=</span> <span class="va">checkNames</span><span class="op">)</span></span>
 <span></span>
 <span><span class="co"># inspect logs ----------------------------------------------------------------------------</span></span>
-<span><span class="fu">ParallelLogger</span><span class="fu">::</span><span class="fu"><a href="https://ohdsi.github.io/ParallelLogger/reference/launchLogViewer.html" class="external-link">launchLogViewer</a></span><span class="op">(</span>logFileName <span class="op">=</span> <span class="fu"><a href="https://rdrr.io/r/base/file.path.html" class="external-link">file.path</a></span><span class="op">(</span><span class="va">outputFolder</span>, <span class="va">cdmSourceName</span>, </span>
+<span><span class="fu">ParallelLogger</span><span class="fu">::</span><span class="fu"><a href="https://ohdsi.github.io/ParallelLogger/reference/launchLogViewer.html" class="external-link">launchLogViewer</a></span><span class="op">(</span>logFileName <span class="op">=</span> <span class="fu"><a href="https://rdrr.io/r/base/file.path.html" class="external-link">file.path</a></span><span class="op">(</span><span class="va">outputFolder</span>,</span>
 <span>                                                      <span class="fu"><a href="https://rdrr.io/r/base/sprintf.html" class="external-link">sprintf</a></span><span class="op">(</span><span class="st">"log_DqDashboard_%s.txt"</span>, <span class="va">cdmSourceName</span><span class="op">)</span><span class="op">)</span><span class="op">)</span></span>
 <span></span>
 <span><span class="co"># (OPTIONAL) if you want to write the JSON file to the results table separately -----------------------------</span></span>
@@ -378,7 +396,7 @@ inst/shinyApps/www</p></li>
 
 <div class="pkgdown">
   <p></p>
-<p>Site built with <a href="https://pkgdown.r-lib.org/" class="external-link">pkgdown</a> 2.1.2.</p>
+<p>Site built with <a href="https://pkgdown.r-lib.org/" class="external-link">pkgdown</a> 2.2.1.</p>
 </div>
 
       </footer>

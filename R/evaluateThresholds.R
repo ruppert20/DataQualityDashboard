@@ -197,7 +197,10 @@
     return(NA)
   }
 
-  normalizeIds <- function(x) gsub("[[:space:]]", "", as.character(x))
+  # Ids may arrive as numbers (readr reads a column of single ids as double)
+  # or as text; format numbers without scientific notation so 2000000000 is
+  # not compared as "2e+09"
+  normalizeIds <- function(x) gsub("[[:space:]]", "", if (is.numeric(x)) .idToChar(x) else as.character(x))
   toUnit <- function(x) suppressWarnings(as.numeric(as.character(x)))
 
   unit <- toUnit(unitConceptId)

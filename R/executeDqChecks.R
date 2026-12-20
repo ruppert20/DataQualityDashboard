@@ -22,7 +22,7 @@
 #' @param cdmDatabaseSchema         The fully qualified database name of the CDM schema
 #' @param resultsDatabaseSchema     The fully qualified database name of the results schema
 #' @param vocabDatabaseSchema       The fully qualified database name of the vocabulary schema (default is to set it as the cdmDatabaseSchema)
-#' @param numThreads                The number of concurrent threads to use to execute the queries
+#' @param numThreads                The number of concurrent threads to use to execute the queries (a whole number >= 1)
 #' @param cdmSourceName             The name of the CDM data source
 #' @param sqlOnly                   Should the SQLs be executed (FALSE) or just returned (TRUE)?
 #' @param sqlOnlyUnionCount         (OPTIONAL) In sqlOnlyIncrementalInsert mode, how many SQL commands to union in each query to insert check results into results table (can speed processing when queries done in parallel). Default is 1.
@@ -30,14 +30,14 @@
 #' @param outputFolder              The folder to output logs, SQL files, and JSON results file to
 #' @param outputFile                (OPTIONAL) File to write results JSON object
 #' @param verboseMode               Boolean to determine if the console will show all execution steps. Default is FALSE
-#' @param writeToTable              Boolean to indicate if the check results will be written to the dqdashboard_results table in the resultsDatabaseSchema. Default is TRUE Values longer than a results-table column (e.g. long concept id lists in concept_id, VARCHAR(255)) are truncated in the uploaded copy only, ending in "..." (checkid keeps a prefix plus a hash of the full id, then "..."); the JSON and CSV outputs keep the full values.
+#' @param writeToTable              Boolean to indicate if the check results will be written to the dqdashboard_results table in the resultsDatabaseSchema. Default is TRUE. Values longer than a results-table column (e.g. long concept id lists in concept_id, VARCHAR(255)) are truncated in the uploaded copy only, ending in "..." (checkid keeps a prefix plus a hash of the full id, then "..."); the JSON and CSV outputs keep the full values.
 #' @param writeTableName            The name of the results table. Defaults to `dqdashboard_results`.  Used when sqlOnly or writeToTable is True.
 #' @param writeToCsv                Boolean to indicate if the check results will be written to a csv file. Default is FALSE
 #' @param csvFile                   (OPTIONAL) CSV file to write results
 #' @param checkLevels               Choose which DQ check levels to execute. Default is all 3 (TABLE, FIELD, CONCEPT)
 #' @param checkSeverity             Choose which DQ check severity levels to execute. Default is all 3 (fatal, convention, characterization)
-#' @param checkNames                (OPTIONAL) Choose which check names to execute. Names can be found in inst/csv/OMOP_CDM_v[cdmVersion]_Check_Descriptions.csv. Note that "cdmTable", "cdmField" and "measureValueCompleteness" are always executed.
-#' @param cohortDefinitionId        The cohort definition id for the cohort you wish to run the DQD on. The package assumes a standard OHDSI cohort table
+#' @param checkNames                (OPTIONAL) Choose which check names to execute. Names can be found in inst/csv/OMOP_CDMv[cdmVersion]_Check_Descriptions.csv. Only the named checks run; include "cdmTable", "cdmField" and "measureValueCompleteness" for the Not Applicable status to account for missing or empty tables and fields (a warning is given otherwise).
+#' @param cohortDefinitionId        The cohort definition id (a single id) for the cohort you wish to run the DQD on. The package assumes a standard OHDSI cohort table
 #'                                  with the fields cohort_definition_id and subject_id.
 #' @param cohortDatabaseSchema      The schema where the cohort table is located.
 #' @param cohortTableName           The name of the cohort table. Defaults to `cohort`.
@@ -45,7 +45,7 @@
 #'                                  - "PersonOnly": Filter only by person_id (no date filtering)
 #'                                  - "PersonDate": Filter by person_id AND date columns within cohort period
 #'                                  - "PersonDateTime": Filter by person_id AND record start/end datetimes against cohort_start_datetime / cohort_end_datetime;
-#'                                    records with a NULL start datetime are excluded. Falls back to the "PersonDate" comparison, with a warning, when the CDM table has no datetime columns or the
+#'                                    records with a NULL start datetime are excluded. Falls back to the "PersonDate" comparison when the CDM table has no datetime columns (silently) or, with a warning, when the
 #'                                    cohort table's cohort_start_datetime / cohort_end_datetime are missing or not populated for every row of the cohort. With sqlOnly = TRUE the database is not
 #'                                    inspected and datetime comparisons are generated as requested.
 #'                                  Default is "PersonOnly". Date filtering applies only to the concept-level plausibleUnitConceptIds, plausibleValueLow, plausibleValueHigh, numericStats and conceptStats checks; all other checks restrict to cohort persons only (as with "PersonOnly"). See the DqdForCohorts vignette.
@@ -55,10 +55,10 @@
 #' @param fieldCheckThresholdLoc    The location of the threshold file for evaluating the field checks. If not specified the default thresholds will be applied.
 #' @param conceptCheckThresholdLoc  The location of the threshold file for evaluating the concept checks. If not specified the default thresholds will be applied.
 #' @param computeDrift              Boolean to enable the temporal data-drift analysis on numeric checks. Emits per (concept, unit) and pooled bucket-by-unit rows containing PSI, Wasserstein-1, and JSD against both the first-regime baseline and the current-regime baseline; non-parametric PELT change-point segmentation on monthly medians via changepoint.np; and a Hampel-filter outlier flag on monthly means. Adds three CSVs alongside the existing numeric stats outputs. Default TRUE.
-#' @param minRegimeMonths           Minimum months required for a regime, enforced natively by changepoint.np during segmentation (minseglen). Default is 3.
+#' @param minRegimeMonths           Minimum months required for a regime, enforced natively by changepoint.np during segmentation (minseglen). A whole number >= 1. Default is 3.
 #' @param maxOriginPoolSize         Maximum number of values kept in each reference pool of the drift analysis: the origin (first-regime) pool and each current-regime pool. A larger pool is replaced by a reproducibly-seeded random subsample without replacement, drawn once per (concept, unit, pool) and used for every monthly comparison against that pool. Must be at least 1000; pass `Inf` to disable capping. Default is 500000.
 #' @param resume                    Boolean controlling whether the Andromeda cache files of the numericStats and conceptStats checks are reused when present. TRUE (default) loads a check's cached query result instead of re-running its SQL. The cache is keyed only by file name, so delete the `.andromeda` files (or set FALSE) after changing the SQL, concept set, cohort, cohortFilterType or additionalSQLFilters.
-#' @param driftMemoryBudgetMB       Memory budget (in MB) that bounds the size of the per-month value lists built by the drift computation; months of very high-volume concepts are randomly subsampled to fit. The raw query result is already held in R memory when drift runs, so this limits drift's additional working set, not the total. Accepts `Inf` (default; no subsampling, so results do not depend on the machine), a numeric MB value (divided by `numThreads` for per-worker share), or `"auto"` (uses 25% of the free system memory detected at start-up, divided by `numThreads`; results then depend on the memory available at run time). Subsamples are seeded per (concept, unit, month), so a given budget gives reproducible results. When subsampling occurs, per-concept summary rows record `subsampled_any`, `pct_obs_used`, `n_months_subsampled`, `subsample_cap_big_months`, and per-month rows record both `n_obs` (original) and `n_obs_used`.
+#' @param driftMemoryBudgetMB       Memory budget (in MB) that bounds the size of the per-month value lists built by the drift computation; months of very high-volume concepts are randomly subsampled to fit. The raw query result is already held in R memory when drift runs, so this limits drift's additional working set, not the total. Accepts `Inf` (default; no subsampling, so results do not depend on the machine), a numeric MB value (divided by `numThreads` for per-worker share), or `"auto"` (uses 25\% of the free system memory detected at start-up, divided by `numThreads`, or Inf if detection fails, e.g. on Windows without wmic; results then depend on the memory available at run time). Subsamples are seeded per (concept, unit, month), so a given budget gives reproducible results. When subsampling occurs, per-concept summary rows record `subsampled_any`, `pct_obs_used`, `n_months_subsampled`, `subsample_cap_big_months`, and per-month rows record both `n_obs` (original) and `n_obs_used`.
 #' @param driftLogLevel             Verbosity of drift-computation log output. `"quiet"` emits only the per-concept summary line + abort reasons + errors (roughly 1 line per concept, plus 2 for the whole run). `"normal"` (default) also emits phase-level progress inside each concept (~10 lines per concept). `"verbose"` reserved for future per-call diagnostics.
 #'
 #' @return A list object of results
@@ -132,9 +132,15 @@ executeDqChecks <- function(connectionDetails,
 
   stopifnot(is.character(cdmDatabaseSchema), is.character(resultsDatabaseSchema), is.numeric(numThreads))
   stopifnot(is.character(cdmSourceName), is.logical(sqlOnly), is.character(outputFolder), is.logical(verboseMode))
+  stopifnot(length(numThreads) == 1, numThreads >= 1, numThreads == round(numThreads))
+  stopifnot(is.logical(writeToCsv), length(writeToCsv) == 1)
+  if (length(cohortDefinitionId) > 1) {
+    stop("cohortDefinitionId must be a single cohort id (the SQL templates filter on one cohort). You passed ",
+         length(cohortDefinitionId), " ids.")
+  }
   stopifnot(is.logical(computeDrift), length(computeDrift) == 1)
   stopifnot(is.numeric(minRegimeMonths), length(minRegimeMonths) == 1,
-            minRegimeMonths >= 1)
+            minRegimeMonths >= 1, minRegimeMonths == round(minRegimeMonths))
   stopifnot(is.numeric(maxOriginPoolSize), length(maxOriginPoolSize) == 1,
             is.infinite(maxOriginPoolSize) || maxOriginPoolSize >= 1000)
   stopifnot(is.logical(resume), length(resume) == 1)
@@ -530,7 +536,7 @@ executeDqChecks <- function(connectionDetails,
 
   if (!sqlOnly && writeToCsv) {
     if (nchar(csvFile) == 0) {
-      csvFile <- sprintf("%s.csv", sub(pattern = "(.*)\\..*$", replacement = "\\1", basename(allResults$outputFile)))
+      csvFile <- sprintf("%s.csv", sub(pattern = "(.*)\\..*$", replacement = "\\1", basename(outputFile)))
     }
     .writeResultsToCsv(
       checkResults = allResults$CheckResults,
@@ -566,12 +572,16 @@ executeDqChecks <- function(connectionDetails,
 #'
 #' Combines the per-check stats CSVs written during this run into one file per
 #' output type. Per-check files are named
-#' `<conceptName>_<cdmTable>_<checkName>_<suffix>.csv` (see `.processCheck`),
+#' `<conceptName>_<cdmTable>_<checkName>[_unit<id>]_<suffix>.csv` (see `.statsFileStem`),
 #' so each file is assigned by its check name and suffix rather than by
 #' inspecting its contents:
-#'   * `*_numericStats_stats.csv`                  -> `aggregated_stats.csv`
-#'   * `*_numericStats_value_as_concept_stats.csv` -> `aggregated_value_as_concept_stats.csv`
-#'   * `*_conceptStats_stats.csv`                  -> `aggregated_concept_stats.csv`
+#'   * `*_numericStats[_unit<id>]_stats.csv`                  -> `aggregated_stats.csv`
+#'   * `*_numericStats[_unit<id>]_value_as_concept_stats.csv` -> `aggregated_value_as_concept_stats.csv`
+#'   * `*_conceptStats[_unit<id>]_stats.csv`                  -> `aggregated_concept_stats.csv`
+#'
+#' Each aggregated file adds a `source_file` column naming the per-check file a
+#' row came from. An aggregated file left by an earlier run is removed when
+#' this run produced no inputs for it.
 #'
 #' Only files modified at or after `since` are included, so outputs left in the
 #' folder by earlier runs (for example with a different cohort) are ignored.
@@ -583,12 +593,13 @@ executeDqChecks <- function(connectionDetails,
 #' @keywords internal
 #'
 .aggregateStatsCsvFiles <- function(outputFolder, since = NULL) {
+  # The optional "_unit<digits>" part is the unit suffix of .statsFileStem()
   targets <- list(
-    list(pattern = "_numericStats_stats\\.csv$",
+    list(pattern = "_numericStats(_unit[0-9_]+)?_stats\\.csv$",
          output = "aggregated_stats.csv"),
-    list(pattern = "_numericStats_value_as_concept_stats\\.csv$",
+    list(pattern = "_numericStats(_unit[0-9_]+)?_value_as_concept_stats\\.csv$",
          output = "aggregated_value_as_concept_stats.csv"),
-    list(pattern = "_conceptStats_stats\\.csv$",
+    list(pattern = "_conceptStats(_unit[0-9_]+)?_stats\\.csv$",
          output = "aggregated_concept_stats.csv")
   )
 
@@ -600,7 +611,15 @@ executeDqChecks <- function(connectionDetails,
       cutoff <- as.POSIXct(floor(as.numeric(since)), origin = "1970-01-01")
       files <- files[file.info(files)$mtime >= cutoff]
     }
-    if (length(files) == 0) next
+    aggregatedPath <- file.path(outputFolder, target$output)
+    if (length(files) == 0) {
+      # Do not leave an aggregate from an earlier run looking current
+      if (file.exists(aggregatedPath)) {
+        file.remove(aggregatedPath)
+        ParallelLogger::logInfo(sprintf("No %s inputs in this run; removed the earlier %s", target$output, aggregatedPath))
+      }
+      next
+    }
 
     ParallelLogger::logInfo(sprintf("Aggregating %d files into %s", length(files), target$output))
     dfs <- lapply(files, function(f) {
@@ -622,7 +641,6 @@ executeDqChecks <- function(connectionDetails,
     dfs <- Filter(Negate(is.null), dfs)
     if (length(dfs) == 0) next
 
-    aggregatedPath <- file.path(outputFolder, target$output)
     utils::write.csv(dplyr::bind_rows(dfs), aggregatedPath, row.names = FALSE)
     ParallelLogger::logInfo(sprintf("Wrote %s", aggregatedPath))
   }

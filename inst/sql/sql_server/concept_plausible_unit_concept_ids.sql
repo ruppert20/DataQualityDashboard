@@ -16,7 +16,7 @@ cohortDefinitionId = @cohortDefinitionId
 cohortDatabaseSchema = @cohortDatabaseSchema
 cohortTableName = @cohortTableName
 }
-additionalSQLFilters = @additionalSQLFilters (optional, additional WHERE clause conditions)
+additionalSQLFilters = @additionalSQLFilters (optional, additional WHERE clause conditions; hasAdditionalSQLFilters = @hasAdditionalSQLFilters)
 **********/
 
 
@@ -42,7 +42,7 @@ FROM
     		ON m.person_id = c.subject_id
     		AND c.cohort_definition_id = @cohortDefinitionId
     	}
-		WHERE m.@cdmFieldName = @conceptId
+		WHERE m.@cdmFieldName IN (@conceptId)
 			AND m.unit_concept_id IS NOT NULL
 			/* '-1' stands for the cases when the only plausible unit_concept_id is no unit; 0 prevents flagging rows with a unit_concept_id of 0, which are checked in standardConceptRecordCompleteness */
 			AND (
@@ -59,7 +59,7 @@ FROM
 				AND m.@recordStartColumn >= c.@cohortStartColumn
 				AND m.@recordStartColumn <= c.@cohortEndColumn
 			}
-			{@additionalSQLFilters != '' & @additionalSQLFilters != 'NA'}?{
+			{@hasAdditionalSQLFilters}?{
 				AND (m.@additionalSQLFilters)
 			}
 		/*violatedRowsEnd*/
@@ -74,7 +74,7 @@ FROM
     		ON m.person_id = c.subject_id
     		AND c.cohort_definition_id = @cohortDefinitionId
   	}
-	WHERE m.@cdmFieldName = @conceptId
+	WHERE m.@cdmFieldName IN (@conceptId)
 		AND (unit_concept_id != 0 OR unit_concept_id IS NULL)
 		-- Cohort period filter. runCheck.R picks datetime columns (record and cohort) in PersonDateTime mode
 		-- when the cohort table has datetimes, and date columns otherwise.
@@ -86,7 +86,7 @@ FROM
 			AND m.@recordStartColumn >= c.@cohortStartColumn
 			AND m.@recordStartColumn <= c.@cohortEndColumn
 		}
-		{@additionalSQLFilters != '' & @additionalSQLFilters != 'NA'}?{
+		{@hasAdditionalSQLFilters}?{
 			AND (m.@additionalSQLFilters)
 		}
 ) denominator

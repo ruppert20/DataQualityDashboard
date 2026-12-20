@@ -16,8 +16,9 @@ Invisibly TRUE; stops with the colliding rows otherwise
 }
 \description{
 numericStats / conceptStats rows are cached and written under
-`.statsFileStem()`. Two rows with the same (normalized) conceptName, table
-and unit filter would otherwise reuse each other's Andromeda cache and
+`.statsFileStem()`. Two rows with the same (normalized, case-insensitive)
+conceptName, table and unit filter would otherwise reuse each other's
+Andromeda cache and
 overwrite each other's CSVs, so they are reported before any query runs.
 }
 \keyword{internal}

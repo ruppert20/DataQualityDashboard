@@ -78,7 +78,7 @@
 
 \item{minRegimeMonths}{Minimum months required for a regime, enforced natively by changepoint.np during segmentation (minseglen). Default 3.}
 
-\item{maxOriginPoolSize}{Maximum size of the origin reference pool for Wasserstein / PSI / JSD comparisons. When the first regime holds more values, a reproducibly-seeded random subsample is drawn once per (concept, unit) group. Pass `Inf` to disable capping. Default 500000.}
+\item{maxOriginPoolSize}{Maximum size of the origin and current-regime reference pools of the drift analysis. A larger pool is replaced by a reproducibly-seeded random subsample. Pass `Inf` to disable capping. Default 500000.}
 
 \item{resume}{Whether to resume from existing Andromeda cache files. Default TRUE.}
 

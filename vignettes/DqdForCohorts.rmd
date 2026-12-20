@@ -42,20 +42,22 @@ For example, if you have a cohort number 123 and the cohort is in the *results* 
                                       outputFolder = outputFolder,
                                       verboseMode = verboseMode,
                                       writeToTable = writeToTable,
-                                      writeTableName = "dqdashboard_results_123",
+                                      writeTableName = "dqdashboard_results",
                                       checkLevels = checkLevels,
                                       tablesToExclude = tablesToExclude,
                                       checkNames = checkNames)
 
  ```
 
- As a note, it is good practice to have the `cdmSourceName` option and the `writeTableName` option reflect the name of the cohort so that the results don't get confused with those of the entire database.
+ As a note, it is good practice to have the `cdmSourceName` option reflect the name of the cohort so that the results don't get confused with those of the entire database. When `cohortDefinitionId` is given, the results table name gets the cohort id appended (`writeTableName = "dqdashboard_results"` writes to `dqdashboard_results_123`).
 
 # Cohort Date Filtering with `cohortFilterType`
 
 By default, cohort-based DQD runs filter CDM records by person only (i.e., any record belonging to a person in the cohort is included, regardless of dates). The `cohortFilterType` parameter allows you to also filter records by their overlap with the cohort period. Date filtering applies only to the concept-level `plausibleUnitConceptIds`, `plausibleValueLow`, `plausibleValueHigh`, `numericStats` and `conceptStats` checks (and to the person and visit denominators of the stats checks); all table- and field-level checks and the `plausibleGender` checks restrict records to cohort persons only, whatever the setting. There are three options:
 
 - **`"PersonOnly"`** (default): Filter only by `person_id`. All records for persons in the cohort are included regardless of dates.
+
+In every mode, records are joined to the cohort table on `person_id`, so a person with several rows for the cohort (several cohort periods) contributes each of their records once **per cohort row** that it matches: with `PersonOnly`, once per cohort row of that person; with `PersonDate` / `PersonDateTime`, once per cohort period the record overlaps. This is intentional (each cohort period is analyzed as its own population), but it means counts, distributions and violation percentages weight such records accordingly.
 - **`"PersonDate"`**: Filter by `person_id` AND require that the record's date columns overlap with the cohort period (`cohort_start_date` to `cohort_end_date`). For tables with both start and end date columns (e.g., `drug_exposure_start_date` / `drug_exposure_end_date`), interval intersection logic is used so that partially overlapping records are included.
 - **`"PersonDateTime"`**: Same as `PersonDate`, but compares the record's start and end *datetime* columns (e.g., `drug_exposure_start_datetime` / `drug_exposure_end_datetime`) with `cohort_start_datetime` / `cohort_end_datetime`. Records whose start datetime is NULL are excluded, because their time within the day is unknown; no time of day is assumed for date-only values. Dates and datetimes are never mixed in one comparison. The check falls back to the `PersonDate` comparison of record dates with cohort dates when:
     - the CDM table has no datetime columns (e.g., `DRUG_ERA`), or
@@ -63,9 +65,9 @@ By default, cohort-based DQD runs filter CDM records by person only (i.e., any r
 
   With `sqlOnly = TRUE` the database is not inspected: `PersonDateTime` is taken at face value, and the generated SQL requires populated `cohort_start_datetime` / `cohort_end_datetime` columns.
 
-In both date and datetime modes, a record with a NULL end value is treated as a single point in time at its start.
+In both date and datetime modes, a record with a NULL end value is treated as a single point in time at its start. In datetime mode this applies to the end **datetime**: a record with an end date but a NULL end datetime is treated as a point at its start datetime, even when its end date lies inside the cohort period. Such a record can therefore be included by `PersonDate` but excluded by `PersonDateTime` (datetime mode never falls back to the date for a single record, so that dates and datetimes are not mixed).
 
-The date and datetime columns used for each CDM table are defined in the `inst/csv/OMOP_CDMv{version}_Date_Columns.csv` configuration file.
+The date and datetime columns used for each CDM table are defined in the configuration file `OMOP_CDMv{version}_Date_Columns.csv` (in `inst/csv`).
 
 ## Example with Date Filtering
 
@@ -84,7 +86,7 @@ DataQualityDashboard::executeDqChecks(connectionDetails = connectionDetails,
                                     outputFolder = outputFolder,
                                     verboseMode = verboseMode,
                                     writeToTable = writeToTable,
-                                    writeTableName = "dqdashboard_results_123",
+                                    writeTableName = "dqdashboard_results",
                                     checkLevels = checkLevels,
                                     tablesToExclude = tablesToExclude,
                                     checkNames = checkNames)
@@ -96,9 +98,15 @@ DataQualityDashboard::executeDqChecks(connectionDetails = connectionDetails,
 When running concept-level checks (`conceptStats`, `numericStats`), the DQD can produce detailed statistics for measurement concepts. These checks:
 
 - Pull the raw rows for the concept set (filtered by cohort and `additionalSQLFilters`) into an **Andromeda** cache file (an on-disk DuckDB data store, Andromeda >= 1.0.0). The rows are then collected into R memory, where the summary statistics and drift metrics are computed, so the statistics are not computed on the CDM database (only the person and visit denominators are counted there). The monthly time stats are aggregated inside Andromeda.
-- Return both the record's date (`measurement_date`, from the table's required date column) and its datetime (`measurement_datetime`, as stored, NULL when absent). Monthly time stats, drift, and `min_date` / `max_date` use the date, so no row is dropped or given an assumed time of day. Which records are included is decided by `cohortFilterType` (above).
-- Compute summary statistics in R (mean, median, percentiles, standard deviation, etc.) grouped by concept and unit. Visit counts ignore records with a NULL `visit_occurrence_id`. `percent_patients` and `percent_visits` use as denominator the persons and visits in `VISIT_OCCURRENCE`, restricted to the cohort when one is given and, for `PersonDate` / `PersonDateTime`, to visits overlapping the cohort period, compared in the same date or datetime mode as the check's own records. The numerator counts every person with a matching record, including records without a visit, so **`percent_patients` can exceed 100%** (for example when some persons have measurements but no visit in `VISIT_OCCURRENCE`).
-- Save results to CSV files in the output folder. Each file is named `<conceptName>_<cdmTable>_<checkName>[_unit<unitConceptId>]_<suffix>.csv`, for example `IC3_gcs_score_measurement_numericStats_stats.csv`. In the name, `conceptName` is normalized (every run of characters other than letters, digits and `_` becomes `_`, so `Heart rate` becomes `Heart_rate`) and `cdmTable` is lower-cased. The check name keeps `numericStats` and `conceptStats` outputs for the same concept set apart, and `_unit<id>` is added when the row filters on a unit. If two selected rows would still produce the same name, `executeDqChecks()` stops before running any query and lists them; give them distinct `conceptName`s.
+- Return both the record's date (`measurement_date`, from the table's required date column) and its datetime (`measurement_datetime`, as stored, NULL when absent; for tables without a datetime column, such as `DRUG_ERA`, it repeats the date). The table must be listed in `inst/csv/OMOP_CDMv{version}_Date_Columns.csv`; otherwise the check is recorded with an error naming the missing entry. Monthly time stats, drift, and `min_date` / `max_date` use the date, so no row is dropped or given an assumed time of day. Which records are included is decided by `cohortFilterType` (above).
+- Compute summary statistics in R (mean, median, percentiles, standard deviation, etc.) grouped by concept and unit. Visit counts ignore records with a NULL `visit_occurrence_id`. `percent_patients` and `percent_visits` use as denominator the persons and visits in `VISIT_OCCURRENCE`, restricted to the cohort when one is given and, for `PersonDate` / `PersonDateTime`, to visits overlapping the cohort period, compared in the same date or datetime mode as the check's own records. The numerator counts every person with a matching record, including records without a visit, so **`percent_patients` can exceed 100%** (for example when some persons have measurements but no visit in `VISIT_OCCURRENCE`). When the denominator is 0 (for example in `PersonDateTime` mode with `visit_start_datetime` not populated), the percentages are written as NA and a warning is logged.
+- Save results to CSV files in the output folder. Each file is named
+
+  ```
+  <conceptName>_<cdmTable>_<checkName>[_unit<unitConceptId>]_<suffix>.csv
+  ```
+
+  for example `IC3_gcs_score_measurement_numericStats_stats.csv`. In the name, `conceptName` is normalized (every run of characters other than letters, digits and `_` becomes `_`, so `Heart rate` becomes `Heart_rate`) and `cdmTable` is lower-cased. The check name keeps `numericStats` and `conceptStats` outputs for the same concept set apart, and `_unit<id>` is added when the row filters on a unit. If two selected rows would still produce the same name, `executeDqChecks()` stops before running any query and lists them; give them distinct `conceptName`s.
     - `*_stats.csv` — static per-concept summary. For `numericStats` (`VALUE_AS_NUMBER_CHECK`) grouped by `(measurement_concept_id, unit_concept_id)` with the full distributional stats (min, percentile_5/25/75/95, median, mean, mode, max, standard_deviation, median_absolute_deviation). For `conceptStats` (`CONCEPT_CENSUS_CHECK`) grouped by `measurement_concept_id` with counts only. Both include an `<conceptName>_<cdmTable>_overall` roll-up row (per unit for `numericStats`).
     - `*_value_as_concept_stats.csv` — for `numericStats` only; counts grouped by `(measurement_concept_id, value_as_concept_id)`.
     - `*_numeric_time_stats.csv` — for `numericStats` only; monthly stats grouped by `(measurement_concept_id, unit_concept_id, year, month)` with `num_meas`, `min`, `mean`, `max`, `standard_deviation`, plus an "overall" roll-up per `(unit_concept_id, year, month)`. Aggregated inside Andromeda; `standard_deviation` is computed from sums and sums of squares.
@@ -109,9 +117,11 @@ When running concept-level checks (`conceptStats`, `numericStats`), the DQD can 
     - `aggregated_value_as_concept_stats.csv` — all `*_numericStats_value_as_concept_stats.csv` files
     - `aggregated_concept_stats.csv` — all `*_conceptStats_stats.csv` files
 
-  Files left in the output folder by earlier runs are not included. Time-stats and drift files are left as per-check files.
+  Each aggregated file adds a `source_file` column naming the per-check file a row came from. Files left in the output folder by earlier runs are not included, and an aggregated file from an earlier run is removed when this run produced no inputs for it. Time-stats and drift files are left as per-check files.
 
-These checks always report as passed in the DQD results (`numViolatedRows = 0`); their output is the CSV files above.
+  A check that returns no rows writes no files, so per-check files from an earlier run in the same folder are not replaced; use a fresh output folder per run, or check the files' modification times.
+
+These checks report no violations in the DQD results (`numViolatedRows = 0`, so they pass) unless the query or the computation fails, in which case the check is recorded with an error or warning; their output is the CSV files above.
 
 ## Units
 
@@ -134,4 +144,4 @@ Andromeda files (`<conceptName>_<cdmTable>_<checkName>[_unit<id>].andromeda`, na
 
 Concept-level checks support an `additionalSQLFilters` column in the concept-level threshold CSV files (`inst/csv/OMOP_CDMv{version}_Concept_Level.csv`). This allows per-concept SQL filter conditions to be injected into the WHERE clause. For example, a `DRUG_EXPOSURE` row could use the filter `route_concept_id IN (4112421, 4171047)` to restrict analysis to specific administration routes. None of the default threshold rows use a filter. The filters are applied by the `plausibleUnitConceptIds`, `plausibleValueLow`, `plausibleValueHigh`, `numericStats` and `conceptStats` checks; the `plausibleGender` checks and all table- and field-level checks ignore them.
 
-The filter is inserted as `AND (m.<filter>)`, where `m` is the alias of the CDM table, so `OR` conditions cannot escape the concept restriction. Only the first column name receives the `m.` prefix; any other columns in the filter must be unambiguous (they must not share a name with a cohort table column).
+The filter is inserted as `AND (m.<filter>)`, where `m` is the alias of the CDM table, so `OR` conditions cannot escape the concept restriction. Only the first column name receives the `m.` prefix; any other columns in the filter must be unambiguous (they must not share a name with a cohort table column). Because of the prefix, the filter must **start with a column name** (not with `NOT`, `(` or a literal; write `route_concept_id NOT IN (...)` rather than `NOT route_concept_id IN (...)`). The filter must not contain `{`, `}` or `@` (SqlRender syntax) or `;` (which `sqlOnlyIncrementalInsert` removes).

@@ -20,6 +20,7 @@ The file stem (without folder or extension)
 }
 \description{
 "<conceptName>_<cdmTable>_<checkName>", plus "_unit<id>" when the row
-filters on a unit.
+filters on a unit (digits only; a list such as "8840, 8876" becomes
+"_unit8840_8876").
 }
 \keyword{internal}

@@ -18,7 +18,7 @@ cohortDefinitionId = @cohortDefinitionId
 cohortDatabaseSchema = @cohortDatabaseSchema
 cohortTableName = @cohortTableName
 }
-additionalSQLFilters = @additionalSQLFilters (optional, additional WHERE clause conditions)
+additionalSQLFilters = @additionalSQLFilters (optional, additional WHERE clause conditions; hasAdditionalSQLFilters = @hasAdditionalSQLFilters)
 **********/
 
 SELECT
@@ -53,6 +53,6 @@ WHERE
 		AND m.@recordStartColumn >= c.@cohortStartColumn
 		AND m.@recordStartColumn <= c.@cohortEndColumn
 	}
-	{@additionalSQLFilters != '' & @additionalSQLFilters != 'NA'}?{
+	{@hasAdditionalSQLFilters}?{
 		AND (m.@additionalSQLFilters)
 	};

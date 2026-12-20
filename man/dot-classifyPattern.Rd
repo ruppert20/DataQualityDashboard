@@ -7,7 +7,7 @@
 .classifyPattern(f)
 }
 \arguments{
-\item{f}{Named list of numeric features from `.driftForGroup()` —
+\item{f}{Named list of numeric features from `.driftForGroup()` -
 max_psi_origin, max_psi_current, driftPsiThreshold, n_regimes,
 min/max_regime_length_months, n_anomalous_months,
 delta_mean/sd/p5/p95_pct, trend_tau_mean, trend_pvalue_mean,

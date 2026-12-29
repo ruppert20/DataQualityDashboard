@@ -19,7 +19,10 @@
   cohortTableName,
   cohortDefinitionId,
   cohortFilterType,
-  cohortHasDatetime,
+  cohortDateColumns,
+  nullDatetimeRecords,
+  recordColumnTypes,
+  datetimeTimeZone,
   cdmVersion,
   outputFolder,
   sqlOnlyUnionCount,
@@ -62,7 +65,13 @@
 
 \item{cohortFilterType}{How to filter records by cohort dates (PersonOnly, PersonDate, PersonDateTime)}
 
-\item{cohortHasDatetime}{Whether the cohort table has datetime columns (cohort_start_datetime, cohort_end_datetime)}
+\item{cohortDateColumns}{The cohort columns the period filter compares with, chosen by their data type (see `.resolveCohortDateColumns()`)}
+
+\item{nullDatetimeRecords}{In PersonDateTime mode, how records with a NULL datetime are filtered: "matchOnDate" (compare the record date with the cohort date) or "exclude". See `.buildCohortPeriodFilter()`.}
+
+\item{recordColumnTypes}{The data types of the CDM date / datetime columns (`.detectRecordColumnTypes()`), or an empty list when unknown}
+
+\item{datetimeTimeZone}{Time zone for BigQuery TIMESTAMP / DATETIME conversions in the cohort period filter}
 
 \item{cdmVersion}{The CDM version (e.g., "5.3", "5.4")}
 

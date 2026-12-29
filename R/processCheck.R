@@ -171,6 +171,24 @@ calculate_mode <- function(x) {
   round(numerator / denominator * 100, 2)
 }
 
+#' Count of records matched to the cohort period on their date
+#'
+#' Sums the 1 / 0 `date_fallback_match` flag returned by the numericStats
+#' and conceptStats queries (see `.buildCohortPeriodFilter()`). NA when the
+#' flag is absent, e.g. a query result cached before the flag was added.
+#'
+#' @param flag The `date_fallback_match` column
+#'
+#' @return The count, or NA
+#'
+#' @keywords internal
+.dateFallbackCount <- function(flag) {
+  if (length(flag) == 0 || all(is.na(flag))) {
+    return(NA_real_)
+  }
+  sum(as.numeric(flag), na.rm = TRUE)
+}
+
 #' Concept ids as plain-integer strings
 #'
 #' Converts id columns to character without scientific notation
@@ -310,7 +328,7 @@ calculate_mode <- function(x) {
           ParallelLogger::logWarn(sprintf(paste(
             "[Check: %s] [CDM Table: %s] VISIT_OCCURRENCE gives %s persons and %s visits for this",
             "check's population; percent_patients / percent_visits are written as NA.",
-            "In PersonDateTime mode, visits with a NULL visit_start_datetime are excluded."),
+            "In PersonDateTime mode with nullDatetimeRecords = 'exclude', visits with a NULL visit_start_datetime are excluded."),
             checkDescription$checkName, check["cdmTableName"], personsDenominator, visitsDenominator))
         }
 
@@ -387,6 +405,15 @@ calculate_mode <- function(x) {
         for (idCol in intersect(c("measurement_concept_id", "unit_concept_id", "value_as_concept_id"), names(qData))) {
           qData[[idCol]] <- .idToChar(qData[[idCol]])
         }
+        # A query result cached (resume = TRUE) before the date-fallback flag
+        # existed has no date_fallback_match column: its counts are written as NA
+        if (!"date_fallback_match" %in% names(qData)) {
+          ParallelLogger::logWarn(sprintf(paste(
+            "%s: the query result has no date_fallback_match column (Andromeda cache from an earlier",
+            "version?); number_date_fallback / percent_date_fallback are written as NA. Delete %s to re-run the query."),
+            file_stem, andromedaFile))
+          qData$date_fallback_match <- rep(NA_integer_, nrow(qData))
+        }
         rowCount <- nrow(qData)
 
         if (grepl('VALUE_AS_NUMBER_CHECK', sql, TRUE)){
@@ -414,6 +441,8 @@ calculate_mode <- function(x) {
               number_of_visits = integer(0),
               percent_patients = numeric(0),
               percent_visits = numeric(0),
+              number_date_fallback = numeric(0),
+              percent_date_fallback = numeric(0),
               percent_missing = numeric(0),
               min_date = as.Date(character(0)),
               max_date = as.Date(character(0))
@@ -439,6 +468,8 @@ calculate_mode <- function(x) {
                               number_of_visits = dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE),
                               percent_patients = .pct(dplyr::n_distinct(person_id), personsDenominator),
                               percent_visits = .pct(dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE), visitsDenominator),
+                              number_date_fallback = .dateFallbackCount(date_fallback_match),
+                              percent_date_fallback = round(.dateFallbackCount(date_fallback_match) / dplyr::n() * 100, 2),
                               percent_missing = round(sum(is.na(value_as_number)) / dplyr::n() * 100, 2),
                               min_date = min(measurement_date),
                               max_date = max(measurement_date)
@@ -461,6 +492,8 @@ calculate_mode <- function(x) {
                               number_of_visits = dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE),
                               percent_patients = .pct(dplyr::n_distinct(person_id), personsDenominator),
                               percent_visits = .pct(dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE), visitsDenominator),
+                              number_date_fallback = .dateFallbackCount(date_fallback_match),
+                              percent_date_fallback = round(.dateFallbackCount(date_fallback_match) / dplyr::n() * 100, 2),
                               percent_missing = round(sum(is.na(value_as_number)) / dplyr::n() * 100, 2),
                               min_date = min(measurement_date),
                               max_date = max(measurement_date)
@@ -477,6 +510,8 @@ calculate_mode <- function(x) {
                               number_of_visits = dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE),
                               percent_patients = .pct(dplyr::n_distinct(person_id), personsDenominator),
                               percent_visits = .pct(dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE), visitsDenominator),
+                              number_date_fallback = .dateFallbackCount(date_fallback_match),
+                              percent_date_fallback = round(.dateFallbackCount(date_fallback_match) / dplyr::n() * 100, 2),
                               min_date = min(measurement_date),
                               max_date = max(measurement_date)
                             ) %>% dplyr::ungroup() %>% dplyr::mutate(percent_missing = NA), qData %>%
@@ -486,6 +521,8 @@ calculate_mode <- function(x) {
                               number_of_visits = dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE),
                               percent_patients = .pct(dplyr::n_distinct(person_id), personsDenominator),
                               percent_visits = .pct(dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE), visitsDenominator),
+                              number_date_fallback = .dateFallbackCount(date_fallback_match),
+                              percent_date_fallback = round(.dateFallbackCount(date_fallback_match) / dplyr::n() * 100, 2),
                               percent_missing = round(sum(is.na(value_as_concept_id)) / dplyr::n() * 100, 2),
                               min_date = min(measurement_date),
                               max_date = max(measurement_date)
@@ -538,6 +575,8 @@ calculate_mode <- function(x) {
               number_of_visits = integer(0),
               percent_patients = numeric(0),
               percent_visits = numeric(0),
+              number_date_fallback = numeric(0),
+              percent_date_fallback = numeric(0),
               min_date = as.Date(character(0)),
               max_date = as.Date(character(0))
             )
@@ -551,6 +590,8 @@ calculate_mode <- function(x) {
                               number_of_visits = dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE),
                               percent_patients = .pct(dplyr::n_distinct(person_id), personsDenominator),
                               percent_visits = .pct(dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE), visitsDenominator),
+                              number_date_fallback = .dateFallbackCount(date_fallback_match),
+                              percent_date_fallback = round(.dateFallbackCount(date_fallback_match) / dplyr::n() * 100, 2),
                               min_date = min(measurement_date),
                               max_date = max(measurement_date)
                             ) %>% dplyr::ungroup(), qData %>%
@@ -560,6 +601,8 @@ calculate_mode <- function(x) {
                               number_of_visits = dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE),
                               percent_patients = .pct(dplyr::n_distinct(person_id), personsDenominator),
                               percent_visits = .pct(dplyr::n_distinct(visit_occurrence_id, na.rm = TRUE), visitsDenominator),
+                              number_date_fallback = .dateFallbackCount(date_fallback_match),
+                              percent_date_fallback = round(.dateFallbackCount(date_fallback_match) / dplyr::n() * 100, 2),
                               min_date = min(measurement_date),
                               max_date = max(measurement_date)
                             ) %>%

@@ -30,7 +30,10 @@
 #' @param cohortTableName           The name of the cohort table.
 #' @param cohortDefinitionId        The cohort definition id for the cohort you wish to run the DQD on. The package assumes a standard OHDSI cohort table called 'Cohort'
 #' @param cohortFilterType          How to filter records by cohort dates (PersonOnly, PersonDate, PersonDateTime)
-#' @param cohortHasDatetime         Whether the cohort table has datetime columns (cohort_start_datetime, cohort_end_datetime)
+#' @param cohortDateColumns         The cohort columns the period filter compares with, chosen by their data type (see `.resolveCohortDateColumns()`)
+#' @param recordColumnTypes         The data types of the CDM date / datetime columns (`.detectRecordColumnTypes()`), or an empty list when unknown
+#' @param datetimeTimeZone          Time zone for BigQuery TIMESTAMP / DATETIME conversions in the cohort period filter
+#' @param nullDatetimeRecords       In PersonDateTime mode, how records with a NULL datetime are filtered: "matchOnDate" (compare the record date with the cohort date) or "exclude". See `.buildCohortPeriodFilter()`.
 #' @param cdmVersion                The CDM version (e.g., "5.3", "5.4")
 #' @param outputFolder              The folder to output logs and SQL files to
 #' @param sqlOnlyUnionCount         (OPTIONAL) How many SQL commands to union before inserting them into output table (speeds processing when queries done in parallel). Default is 1.
@@ -63,7 +66,10 @@
                       cohortTableName,
                       cohortDefinitionId,
                       cohortFilterType,
-                      cohortHasDatetime,
+                      cohortDateColumns,
+                      nullDatetimeRecords,
+                      recordColumnTypes,
+                      datetimeTimeZone,
                       cdmVersion,
                       outputFolder,
                       sqlOnlyUnionCount,
@@ -109,7 +115,24 @@
       # Get date columns for this table from configuration
       tableName <- check["cdmTableName"]
       dateColConfig <- .getDateColumns(tableName, cdmVersion)
-      cohortCols <- .getCohortFilterColumns(dateColConfig, cohortFilterType, cohortHasDatetime)
+      # The filter uses the columns' actual data types (.applyRecordColumnTypes)
+      filterColConfig <- .applyRecordColumnTypes(dateColConfig, recordColumnTypes[[tolower(tableName)]])
+      cohortCols <- .getCohortFilterColumns(filterColConfig, cohortFilterType, cohortDateColumns)
+
+      # Cohort period filter for the check's records and for the person/visit
+      # denominator. Visits are compared in the same mode (date or datetime)
+      # as the check's records, so numerators and denominators match.
+      applyPeriodFilter <- cohort && cohortFilterType != "PersonOnly"
+      periodFilter <- .buildCohortPeriodFilter(filterColConfig, cohortCols$useDatetime, cohortDateColumns,
+                                               nullDatetimeRecords, applyPeriodFilter,
+                                               connectionDetails$dbms, datetimeTimeZone)
+      visitColConfig <- .applyRecordColumnTypes(.getDateColumns("visit_occurrence", cdmVersion),
+                                                recordColumnTypes[["visit_occurrence"]])
+      visitPeriodFilter <- .buildCohortPeriodFilter(visitColConfig,
+                                                    cohortCols$useDatetime && !is.na(visitColConfig$datetimeColumn) &&
+                                                      !is.na(visitColConfig$endDatetimeColumn),
+                                                    cohortDateColumns, nullDatetimeRecords, applyPeriodFilter,
+                                                    connectionDetails$dbms, datetimeTimeZone)
 
       # The stats checks always select the table's date column, and the
       # concept plausibility checks use it for PersonDate / PersonDateTime
@@ -145,7 +168,6 @@
         list(cohortTableName = cohortTableName),
         list(cohortDefinitionId = cohortDefinitionId),
         list(cohortFilterType = cohortFilterType),
-        list(cohortHasDatetime = cohortHasDatetime),
         list(vocabDatabaseSchema = vocabDatabaseSchema),
         list(cohort = cohort),
         list(dateColumn = ifelse(is.na(dateColConfig$dateColumn), "", dateColConfig$dateColumn)),
@@ -153,6 +175,10 @@
         list(endDateColumn = ifelse(is.na(dateColConfig$endDateColumn), "", dateColConfig$endDateColumn)),
         list(endDatetimeColumn = ifelse(is.na(dateColConfig$endDatetimeColumn), "", dateColConfig$endDatetimeColumn)),
         cohortCols,
+        list(nullDatetimeRecords = nullDatetimeRecords),
+        list(cohortPeriodFilter = periodFilter$filter),
+        list(dateFallbackFlag = periodFilter$flag),
+        list(visitCohortPeriodFilter = visitPeriodFilter$filter),
         list(hasAdditionalSQLFilters = hasAdditionalSQLFilters),
         unlist(columns, recursive = FALSE)
       )

@@ -11,6 +11,7 @@ plausibleUnitConceptIds = @plausibleUnitConceptIds
 cohortFilterType = @cohortFilterType (PersonOnly, PersonDate, PersonDateTime)
 recordStartColumn = @recordStartColumn, recordEndColumn = @recordEndColumn (optional)
 cohortStartColumn = @cohortStartColumn, cohortEndColumn = @cohortEndColumn
+nullDatetimeRecords = @nullDatetimeRecords (matchOnDate, exclude)
 {@cohort}?{
 cohortDefinitionId = @cohortDefinitionId
 cohortDatabaseSchema = @cohortDatabaseSchema
@@ -49,16 +50,10 @@ FROM
 				('@plausibleUnitConceptIds' = '-1' AND m.unit_concept_id != 0)
 				OR m.unit_concept_id NOT IN (@plausibleUnitConceptIds, 0)
 			)
-			-- Cohort period filter. runCheck.R picks datetime columns (record and cohort) in PersonDateTime mode
-			-- when the cohort table has datetimes, and date columns otherwise.
-			{@cohort & @cohortFilterType != 'PersonOnly' & @recordEndColumn != ''}?{
-				AND m.@recordStartColumn <= c.@cohortEndColumn
-				AND COALESCE(m.@recordEndColumn, m.@recordStartColumn) >= c.@cohortStartColumn
-			}
-			{@cohort & @cohortFilterType != 'PersonOnly' & @recordEndColumn == ''}?{
-				AND m.@recordStartColumn >= c.@cohortStartColumn
-				AND m.@recordStartColumn <= c.@cohortEndColumn
-			}
+			-- Cohort period filter, built in R (.buildCohortPeriodFilter): empty without a cohort or with PersonOnly.
+			-- record dates vs cohort dates, or record datetimes vs cohort datetimes in PersonDateTime mode, where a
+			-- NULL record datetime is compared on its date with the cohort date when nullDatetimeRecords = 'matchOnDate'
+			@cohortPeriodFilter
 			{@hasAdditionalSQLFilters}?{
 				AND (m.@additionalSQLFilters)
 			}
@@ -76,16 +71,10 @@ FROM
   	}
 	WHERE m.@cdmFieldName IN (@conceptId)
 		AND (unit_concept_id != 0 OR unit_concept_id IS NULL)
-		-- Cohort period filter. runCheck.R picks datetime columns (record and cohort) in PersonDateTime mode
-		-- when the cohort table has datetimes, and date columns otherwise.
-		{@cohort & @cohortFilterType != 'PersonOnly' & @recordEndColumn != ''}?{
-			AND m.@recordStartColumn <= c.@cohortEndColumn
-			AND COALESCE(m.@recordEndColumn, m.@recordStartColumn) >= c.@cohortStartColumn
-		}
-		{@cohort & @cohortFilterType != 'PersonOnly' & @recordEndColumn == ''}?{
-			AND m.@recordStartColumn >= c.@cohortStartColumn
-			AND m.@recordStartColumn <= c.@cohortEndColumn
-		}
+		-- Cohort period filter, built in R (.buildCohortPeriodFilter): empty without a cohort or with PersonOnly.
+		-- record dates vs cohort dates, or record datetimes vs cohort datetimes in PersonDateTime mode, where a
+		-- NULL record datetime is compared on its date with the cohort date when nullDatetimeRecords = 'matchOnDate'
+		@cohortPeriodFilter
 		{@hasAdditionalSQLFilters}?{
 			AND (m.@additionalSQLFilters)
 		}

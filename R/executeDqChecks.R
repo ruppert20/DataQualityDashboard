@@ -43,12 +43,27 @@
 #' @param cohortTableName           The name of the cohort table. Defaults to `cohort`.
 #' @param cohortFilterType          How to filter records by cohort dates. Options are:
 #'                                  - "PersonOnly": Filter only by person_id (no date filtering)
-#'                                  - "PersonDate": Filter by person_id AND date columns within cohort period
-#'                                  - "PersonDateTime": Filter by person_id AND record start/end datetimes against cohort_start_datetime / cohort_end_datetime;
-#'                                    records with a NULL start datetime are excluded. Falls back to the "PersonDate" comparison when the CDM table has no datetime columns (silently) or, with a warning, when the
-#'                                    cohort table's cohort_start_datetime / cohort_end_datetime are missing or not populated for every row of the cohort. With sqlOnly = TRUE the database is not
-#'                                    inspected and datetime comparisons are generated as requested.
+#'                                  - "PersonDate": Filter by person_id AND record dates against the cohort dates: cohort_start_date / cohort_end_date as stored when they are
+#'                                    DATE typed, otherwise (DATETIME / TIMESTAMP, or not inspected with sqlOnly) their date part.
+#'                                  - "PersonDateTime": Filter by person_id AND record start/end datetimes against the cohort datetimes; records with a NULL datetime are handled by
+#'                                    `nullDatetimeRecords`. The cohort datetimes are the first pair that is datetime typed, populated for every cohort row and has a time of day in
+#'                                    some row: cohort_start_datetime / cohort_end_datetime, else cohort_start_date / cohort_end_date (datetimes stored in the date columns).
+#'                                    The types are read from the cohort table at start-up. Falls back to the "PersonDate" comparison when the CDM table has no datetime columns (silently)
+#'                                    or, with a warning giving each column's type and counts, when no cohort pair qualifies. With sqlOnly = TRUE the database is not inspected:
+#'                                    cohort_start_datetime / cohort_end_datetime are used as the cohort datetimes, and the date part of cohort_start_date / cohort_end_date as the dates.
 #'                                  Default is "PersonOnly". Date filtering applies only to the concept-level plausibleUnitConceptIds, plausibleValueLow, plausibleValueHigh, numericStats and conceptStats checks; all other checks restrict to cohort persons only (as with "PersonOnly"). See the DqdForCohorts vignette.
+#' @param nullDatetimeRecords       How "PersonDateTime" filtering treats a record (or visit, for the stats denominators) whose datetime is NULL. Options are:
+#'                                  - "matchOnDate" (default): compare the record's date with the cohort's date (cohort_start_date / cohort_end_date) instead, so a record whose
+#'                                    time of day is unknown is kept when it could have overlapped the cohort period. A NULL start datetime falls back to the start date and a NULL
+#'                                    end datetime to the end date (a record with neither end value is a point at its start). Dates are only compared with dates and datetimes with datetimes.
+#'                                  - "exclude": a record with a NULL start datetime is excluded, and one with a NULL end datetime is treated as a point at its start datetime.
+#'                                  The numericStats and conceptStats queries return a `date_fallback_match` column (1 when the record was matched on a date because a datetime was NULL,
+#'                                  otherwise 0), summarized as `number_date_fallback` / `percent_date_fallback` in their `_stats.csv` and `_value_as_concept_stats.csv` files.
+#'                                  Has no effect with "PersonOnly", "PersonDate", or when "PersonDateTime" falls back to comparing dates.
+#' @param datetimeTimeZone          Time zone (an IANA name such as "America/New_York", or "UTC", the default) used on BigQuery, which cannot compare TIMESTAMP with DATE or
+#'                                  DATETIME values, when the cohort period filter converts between them: the date of a TIMESTAMP cohort column, the time-of-day check of a
+#'                                  TIMESTAMP cohort column, and a cohort datetime converted to the type (DATETIME or TIMESTAMP) of the CDM column it is compared with. Set it to
+#'                                  the time zone in which the DATETIME values (local times without a zone) were recorded. A warning lists the conversions made. Not used on other platforms.
 #' @param tablesToExclude           (OPTIONAL) Choose which CDM tables to exclude from the execution.
 #' @param cdmVersion                The CDM version to target for the data source. Options are "5.2", "5.3", or "5.4". By default, "5.3" is used.
 #' @param tableCheckThresholdLoc    The location of the threshold file for evaluating the table checks. If not specified the default thresholds will be applied.
@@ -57,7 +72,7 @@
 #' @param computeDrift              Boolean to enable the temporal data-drift analysis on numeric checks. Emits per (concept, unit) and pooled bucket-by-unit rows containing PSI, Wasserstein-1, and JSD against both the first-regime baseline and the current-regime baseline; non-parametric PELT change-point segmentation on monthly medians via changepoint.np; and a Hampel-filter outlier flag on monthly means. Adds three CSVs alongside the existing numeric stats outputs. Default TRUE.
 #' @param minRegimeMonths           Minimum months required for a regime, enforced natively by changepoint.np during segmentation (minseglen). A whole number >= 1. Default is 3.
 #' @param maxOriginPoolSize         Maximum number of values kept in each reference pool of the drift analysis: the origin (first-regime) pool and each current-regime pool. A larger pool is replaced by a reproducibly-seeded random subsample without replacement, drawn once per (concept, unit, pool) and used for every monthly comparison against that pool. Must be at least 1000; pass `Inf` to disable capping. Default is 500000.
-#' @param resume                    Boolean controlling whether the Andromeda cache files of the numericStats and conceptStats checks are reused when present. TRUE (default) loads a check's cached query result instead of re-running its SQL. The cache is keyed only by file name, so delete the `.andromeda` files (or set FALSE) after changing the SQL, concept set, cohort, cohortFilterType or additionalSQLFilters.
+#' @param resume                    Boolean controlling whether the Andromeda cache files of the numericStats and conceptStats checks are reused when present. TRUE (default) loads a check's cached query result instead of re-running its SQL. The cache is keyed only by file name, so delete the `.andromeda` files (or set FALSE) after changing the SQL, concept set, cohort, cohortFilterType, nullDatetimeRecords or additionalSQLFilters.
 #' @param driftMemoryBudgetMB       Memory budget (in MB) that bounds the size of the per-month value lists built by the drift computation; months of very high-volume concepts are randomly subsampled to fit. The raw query result is already held in R memory when drift runs, so this limits drift's additional working set, not the total. Accepts `Inf` (default; no subsampling, so results do not depend on the machine), a numeric MB value (divided by `numThreads` for per-worker share), or `"auto"` (uses 25\% of the free system memory detected at start-up, divided by `numThreads`, or Inf if detection fails, e.g. on Windows without wmic; results then depend on the memory available at run time). Subsamples are seeded per (concept, unit, month), so a given budget gives reproducible results. When subsampling occurs, per-concept summary rows record `subsampled_any`, `pct_obs_used`, `n_months_subsampled`, `subsample_cap_big_months`, and per-month rows record both `n_obs` (original) and `n_obs_used`.
 #' @param driftLogLevel             Verbosity of drift-computation log output. `"quiet"` emits only the per-concept summary line + abort reasons + errors (roughly 1 line per concept, plus 2 for the whole run). `"normal"` (default) also emits phase-level progress inside each concept (~10 lines per concept). `"verbose"` reserved for future per-call diagnostics.
 #'
@@ -97,6 +112,8 @@ executeDqChecks <- function(connectionDetails,
                             cohortDatabaseSchema = resultsDatabaseSchema,
                             cohortTableName = "cohort",
                             cohortFilterType = "PersonOnly",
+                            nullDatetimeRecords = "matchOnDate",
+                            datetimeTimeZone = "UTC",
                             tablesToExclude = c("CONCEPT", "VOCABULARY", "CONCEPT_ANCESTOR", "CONCEPT_RELATIONSHIP", "CONCEPT_CLASS", "CONCEPT_SYNONYM", "RELATIONSHIP", "DOMAIN"),
                             cdmVersion = "5.3",
                             tableCheckThresholdLoc = "default",
@@ -180,6 +197,18 @@ executeDqChecks <- function(connectionDetails,
     stop('cohortFilterType must be one of "PersonOnly", "PersonDate", or "PersonDateTime". You passed in "', cohortFilterType, '"')
   }
 
+  if (length(nullDatetimeRecords) != 1 || !nullDatetimeRecords %in% c("matchOnDate", "exclude")) {
+    stop('nullDatetimeRecords must be one of "matchOnDate" or "exclude". You passed in "',
+         paste(nullDatetimeRecords, collapse = ", "), '"')
+  }
+
+  # The time zone is written into the SQL as a literal
+  if (!is.character(datetimeTimeZone) || length(datetimeTimeZone) != 1 ||
+      !grepl("^[A-Za-z0-9_+:/-]+$", datetimeTimeZone)) {
+    stop('datetimeTimeZone must be a single time zone name such as "UTC" or "America/New_York". You passed in "',
+         paste(datetimeTimeZone, collapse = ", "), '"')
+  }
+
   stopifnot(
     is.null(checkNames) | is.character(checkNames),
     is.character(checkSeverity),
@@ -225,6 +254,8 @@ executeDqChecks <- function(connectionDetails,
       cohortDatabaseSchema = cohortDatabaseSchema,
       cohortTableName = cohortTableName,
       cohortFilterType = cohortFilterType,
+      nullDatetimeRecords = nullDatetimeRecords,
+      datetimeTimeZone = datetimeTimeZone,
       tablesToExclude = tablesToExclude,
       cdmVersion = cdmVersion,
       tableCheckThresholdLoc = tableCheckThresholdLoc,
@@ -270,15 +301,20 @@ executeDqChecks <- function(connectionDetails,
     }
     metadata$dqdVersion <- as.character(packageVersion("DataQualityDashboard"))
 
-    # Decide whether PersonDateTime can compare datetimes: the cohort table
-    # must have populated cohort_start_datetime / cohort_end_datetime columns.
-    cohortHasDatetime <- FALSE
-    if (length(cohortDefinitionId) > 0 && cohortFilterType == "PersonDateTime") {
-      cohortHasDatetime <- .detectCohortDatetime(
+    # Choose the cohort columns the period filter compares with, by their
+    # data type and content: cohort_start_date / cohort_end_date may be DATE
+    # or DATETIME, and cohort_start_datetime / cohort_end_datetime may be
+    # absent, partly populated, DATE typed or hold dates at midnight.
+    cohortDateColumns <- .resolveCohortDateColumns(NULL, "PersonOnly", connectionDetails$dbms, datetimeTimeZone)
+    if (length(cohortDefinitionId) > 0 && cohortFilterType != "PersonOnly") {
+      cohortDateColumns <- .detectCohortDateColumns(
         connection = connection,
+        dbms = connectionDetails$dbms,
         cohortDatabaseSchema = cohortDatabaseSchema,
         cohortTableName = cohortTableName,
-        cohortDefinitionId = cohortDefinitionId
+        cohortDefinitionId = cohortDefinitionId,
+        cohortFilterType = cohortFilterType,
+        timeZone = datetimeTimeZone
       )
     }
 
@@ -288,11 +324,13 @@ executeDqChecks <- function(connectionDetails,
       dqdVersion = as.character(packageVersion("DataQualityDashboard")),
       cdmSourceName = cdmSourceName
     )
-    # sqlOnly mode cannot inspect the database: trust the requested mode.
-    # PersonDateTime then requires populated cohort_start_datetime /
-    # cohort_end_datetime columns when the generated SQL is run.
-    cohortHasDatetime <- (cohortFilterType == "PersonDateTime")
-    if (cohortHasDatetime && length(cohortDefinitionId) > 0) {
+    # sqlOnly mode cannot inspect the database: cohort dates are compared
+    # on the date part of cohort_start_date / cohort_end_date (correct for
+    # DATE and DATETIME columns), and PersonDateTime compares record
+    # datetimes with cohort_start_datetime / cohort_end_datetime, which must
+    # then be populated datetimes when the generated SQL is run.
+    cohortDateColumns <- .resolveCohortDateColumns(NULL, cohortFilterType, connectionDetails$dbms, datetimeTimeZone)
+    if (cohortDateColumns$useDatetime && length(cohortDefinitionId) > 0) {
       ParallelLogger::logInfo(paste(
         "sqlOnly with cohortFilterType = 'PersonDateTime': the generated SQL compares record",
         "datetimes with cohort_start_datetime / cohort_end_datetime (not verified against the database)."
@@ -426,6 +464,24 @@ executeDqChecks <- function(connectionDetails,
     .checkStatsFileStems(checkDescriptionsDf, conceptChecks)
   }
 
+  # Data types of the CDM date / datetime columns the cohort period filter
+  # compares: a record date column stored as a datetime is compared on its
+  # date part, a datetime column stored as DATE counts as absent, and on
+  # BigQuery cohort datetimes are converted to the CDM column's type
+  recordColumnTypes <- list()
+  if (!sqlOnly && length(cohortDefinitionId) > 0 && cohortFilterType != "PersonOnly") {
+    typeConnection <- DatabaseConnector::connect(connectionDetails = connectionDetails)
+    recordColumnTypes <- tryCatch(
+      .detectRecordColumnTypes(typeConnection, connectionDetails$dbms, cdmDatabaseSchema,
+                               unique(conceptChecks$cdmTableName), cdmVersion),
+      error = function(e) {
+        ParallelLogger::logWarn(sprintf("Could not read the CDM column types: %s", conditionMessage(e)))
+        list()
+      },
+      finally = DatabaseConnector::disconnect(typeConnection))
+    .logDatetimeConversions(connectionDetails$dbms, cohortDateColumns, recordColumnTypes, datetimeTimeZone)
+  }
+
   checkDescriptions <- split(checkDescriptionsDf, seq_len(nrow(checkDescriptionsDf)))
 
   connection <- NULL
@@ -453,7 +509,10 @@ executeDqChecks <- function(connectionDetails,
     cohortTableName,
     cohortDefinitionId,
     cohortFilterType,
-    cohortHasDatetime,
+    cohortDateColumns,
+    nullDatetimeRecords,
+    recordColumnTypes,
+    datetimeTimeZone,
     cdmVersion,
     outputFolder,
     sqlOnlyUnionCount,

@@ -4,29 +4,32 @@
 \alias{.getCohortFilterColumns}
 \title{Choose the record and cohort columns used by the cohort period filter}
 \usage{
-.getCohortFilterColumns(dateColConfig, cohortFilterType, cohortHasDatetime)
+.getCohortFilterColumns(dateColConfig, cohortFilterType, cohortDateColumns)
 }
 \arguments{
 \item{dateColConfig}{The list returned by `.getDateColumns()`}
 
 \item{cohortFilterType}{"PersonOnly", "PersonDate" or "PersonDateTime"}
 
-\item{cohortHasDatetime}{Whether the cohort table has datetime columns}
+\item{cohortDateColumns}{The list returned by `.resolveCohortDateColumns()`}
 }
 \value{
 A list with recordStartColumn, recordEndColumn ("" when the table
   has no end column for the chosen mode), cohortStartColumn,
-  cohortEndColumn and useDatetime
+  cohortEndColumn (the cohort SQL expressions compared with) and
+  useDatetime
 }
 \description{
 Datetime mode applies when `cohortFilterType` is "PersonDateTime", the
-cohort table has `cohort_start_datetime` / `cohort_end_datetime`, and the
-CDM table has a datetime column (and an end datetime column if it has an
-end date): records are compared on their start (and, when the table has
-one, end) datetime against the cohort datetimes.
+cohort table has usable datetimes (`useDatetime` of
+`.resolveCohortDateColumns()`), and the CDM table has a datetime column
+(and an end datetime column if it has an end date): records are compared
+on their start (and, when the table has one, end) datetime against the
+cohort datetimes.
 Otherwise (PersonDate, or PersonDateTime when either side lacks datetimes)
 records are compared on their start/end dates against the cohort dates.
 Date and datetime values are never mixed in one comparison, and no time of
-day is assumed for date-only values.
+day is assumed for date-only values. How a record with a NULL datetime is
+handled in datetime mode is decided by `.buildCohortPeriodFilter()`.
 }
 \keyword{internal}

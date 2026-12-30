@@ -44,17 +44,50 @@ Cohorts and filters
 - New `cohortFilterType` parameter on `executeDqChecks()`: `"PersonOnly"`
   (default), `"PersonDate"` or `"PersonDateTime"` to restrict records to the
   cohort periods. `"PersonDateTime"` compares record start/end datetimes with
-  the cohort datetimes. It falls back to comparing dates when the CDM table
-  has no datetime columns, and, with a warning, when the cohort's
-  `cohort_start_datetime` / `cohort_end_datetime` are missing or not
-  populated for every cohort row. A record with an end date but no end
-  datetime is compared as a point at its start datetime. In `sqlOnly` mode the requested mode is
-  used as given. Date columns per table are configured in
+  the cohort datetimes. The cohort columns are chosen by their data type,
+  read from the cohort table at start-up: record dates are compared with
+  `cohort_start_date` / `cohort_end_date` as stored when they are DATE typed
+  and with their date part when they are DATETIME / TIMESTAMP; the cohort
+  datetimes are `cohort_start_datetime` / `cohort_end_datetime`, or
+  `cohort_start_date` / `cohort_end_date` when those hold datetimes, provided
+  the pair is datetime typed, populated for every cohort row and not all at
+  midnight. Otherwise `"PersonDateTime"` compares dates, with a warning
+  giving each column's type and counts; it also compares dates when the CDM
+  table has no datetime columns. In `sqlOnly` mode the database is not
+  inspected: the date part of the cohort date columns and
+  `cohort_start_datetime` / `cohort_end_datetime` are used, as requested.
+  Date columns per table are configured in
   `inst/csv/OMOP_CDMv*_Date_Columns.csv`. Date filtering applies to the
   `plausibleUnitConceptIds`, `plausibleValueLow`, `plausibleValueHigh`,
   `numericStats` and `conceptStats` checks; other checks restrict to cohort
   persons only. Persons with several cohort rows contribute their records
   once per matching cohort row.
+- New `nullDatetimeRecords` parameter on `executeDqChecks()` for
+  `"PersonDateTime"`: with `"matchOnDate"` (default) a record whose start or
+  end datetime is NULL is compared on its start or end date with
+  the cohort dates, so it is kept when it could have
+  overlapped the cohort period; with `"exclude"` a NULL start datetime
+  excludes the record and a NULL end datetime makes it a point at its start
+  datetime. Dates are only compared with dates and datetimes with datetimes.
+  The same rule applies to the person and visit denominators. The
+  `numericStats` / `conceptStats` queries return a 1 / 0
+  `date_fallback_match` flag, summarized as `number_date_fallback` /
+  `percent_date_fallback` in their `_stats.csv` and
+  `_value_as_concept_stats.csv` files.
+- The CDM date / datetime columns compared by the cohort period filter are
+  also used by their actual types: a `*_date` column stored as a datetime is
+  compared on its date part, and a `*_datetime` column stored as DATE is
+  treated as absent. Column types are read from INFORMATION_SCHEMA on
+  BigQuery and DuckDB and from the JDBC driver's metadata for a query that
+  returns no rows elsewhere, so time-zone-aware types (e.g. SQL Server
+  DATETIMEOFFSET, PostgreSQL TIMESTAMPTZ) are recognized. An Oracle DATE
+  is treated as a datetime (its date part is taken with `TRUNC()`).
+- BigQuery: column types are read from `INFORMATION_SCHEMA.COLUMNS`, and
+  because BigQuery cannot compare TIMESTAMP with DATE or DATETIME, cohort
+  datetimes are converted to the type of the CDM column they are compared
+  with, and the dates of TIMESTAMP cohort columns are taken, in the new
+  `datetimeTimeZone` time zone of `executeDqChecks()` (default `"UTC"`).
+  Each conversion is logged as a warning.
 - `cohortDefinitionId` must be a single id.
 - Table and field names are matched case-insensitively when assigning the Not
   Applicable status and when applying `tablesToExclude`.

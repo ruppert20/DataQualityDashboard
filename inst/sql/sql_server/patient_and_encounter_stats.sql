@@ -8,6 +8,7 @@ cdmFieldName = @cdmFieldName
 conceptId = @conceptId
 cohortFilterType = @cohortFilterType (PersonOnly, PersonDate, PersonDateTime)
 useDatetime = @useDatetime (TRUE when the check compares datetimes; see .getCohortFilterColumns)
+nullDatetimeRecords = @nullDatetimeRecords (matchOnDate, exclude)
 {@cohort}?{
 cohortDefinitionId = @cohortDefinitionId
 cohortDatabaseSchema = @cohortDatabaseSchema
@@ -29,14 +30,9 @@ FROM @cdmDatabaseSchema.VISIT_OCCURRENCE m
 	}
 {@cohort & @cohortFilterType != 'PersonOnly'}?{
 WHERE 1=1
-	-- Same comparison mode as the check's own records (runCheck.R, .getCohortFilterColumns):
-	-- visit datetimes vs cohort datetimes in datetime mode, visit dates vs cohort dates otherwise
-	-- (COALESCE treats a visit with no end as a single point at its start)
-	{@useDatetime}?{
-		AND m.visit_start_datetime <= c.cohort_end_datetime
-		AND COALESCE(m.visit_end_datetime, m.visit_start_datetime) >= c.cohort_start_datetime
-	}:{
-		AND m.visit_start_date <= c.cohort_end_date
-		AND COALESCE(m.visit_end_date, m.visit_start_date) >= c.cohort_start_date
-	}
+	-- Same comparison mode as the check's own records (runCheck.R, .buildCohortPeriodFilter on
+	-- VISIT_OCCURRENCE): visit dates vs cohort dates, or visit datetimes vs cohort datetimes in datetime
+	-- mode, where a visit with a NULL datetime is compared on its date with the cohort date when
+	-- nullDatetimeRecords = 'matchOnDate'. A visit with no end is a single point at its start.
+	@visitCohortPeriodFilter
 }

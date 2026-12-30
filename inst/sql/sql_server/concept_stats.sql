@@ -10,6 +10,7 @@ dateColumn = @dateColumn, datetimeColumn = @datetimeColumn
 cohortFilterType = @cohortFilterType (PersonOnly, PersonDate, PersonDateTime)
 recordStartColumn = @recordStartColumn, recordEndColumn = @recordEndColumn (optional)
 cohortStartColumn = @cohortStartColumn, cohortEndColumn = @cohortEndColumn
+nullDatetimeRecords = @nullDatetimeRecords (matchOnDate, exclude)
 {@cohort}?{
 cohortDefinitionId = @cohortDefinitionId
 cohortDatabaseSchema = @cohortDatabaseSchema
@@ -26,6 +27,9 @@ SELECT
 	m.@dateColumn as measurement_date,
 	-- As stored: NULL when the record has no datetime (tables without a datetime column repeat the date)
 	m.@datetimeColumn as measurement_datetime,
+	-- 1 when the record had no datetime and was matched to the cohort period on its date
+	-- (PersonDateTime with nullDatetimeRecords = 'matchOnDate'), otherwise 0
+	@dateFallbackFlag as date_fallback_match,
 	m.@cdmFieldName as measurement_concept_id
 
 FROM @cdmDatabaseSchema.@cdmTableName m
@@ -36,16 +40,10 @@ FROM @cdmDatabaseSchema.@cdmTableName m
 	}
 WHERE
 	m.@cdmFieldName IN (@conceptId)
-	-- Cohort period filter. runCheck.R picks datetime columns (record and cohort) in PersonDateTime mode
-	-- when the cohort table has datetimes, and date columns otherwise.
-	{@cohort & @cohortFilterType != 'PersonOnly' & @recordEndColumn != ''}?{
-		AND m.@recordStartColumn <= c.@cohortEndColumn
-		AND COALESCE(m.@recordEndColumn, m.@recordStartColumn) >= c.@cohortStartColumn
-	}
-	{@cohort & @cohortFilterType != 'PersonOnly' & @recordEndColumn == ''}?{
-		AND m.@recordStartColumn >= c.@cohortStartColumn
-		AND m.@recordStartColumn <= c.@cohortEndColumn
-	}
+	-- Cohort period filter, built in R (.buildCohortPeriodFilter): empty without a cohort or with PersonOnly.
+	-- record dates vs cohort dates, or record datetimes vs cohort datetimes in PersonDateTime mode, where a
+	-- NULL record datetime is compared on its date with the cohort date when nullDatetimeRecords = 'matchOnDate'
+	@cohortPeriodFilter
 	{@hasAdditionalSQLFilters}?{
 		AND (m.@additionalSQLFilters)
 	};

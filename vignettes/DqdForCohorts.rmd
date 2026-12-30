@@ -21,6 +21,8 @@ Running the Data Quality Dashboard for a cohort is fairly straightforward. The `
 - **`cohortDatabaseSchema`**: The schema where the cohort table is located (defaults to `resultsDatabaseSchema`).
 - **`cohortTableName`**: The name of the cohort table (defaults to `"cohort"`).
 - **`cohortFilterType`**: How to filter CDM records by cohort dates (see below).
+- **`nullDatetimeRecords`**: With `cohortFilterType = "PersonDateTime"`, how records whose datetime is NULL are filtered: `"matchOnDate"` (default) or `"exclude"` (see below).
+- **`datetimeTimeZone`**: On BigQuery, the time zone used when the cohort period filter converts between TIMESTAMP and DATETIME / DATE values (default `"UTC"`; see below).
 
 By default, the tool assumes that the table being referenced is a standard OHDSI cohort table with at least the columns **cohort_definition_id** and **subject_id**.
 
@@ -58,14 +60,71 @@ By default, cohort-based DQD runs filter CDM records by person only (i.e., any r
 - **`"PersonOnly"`** (default): Filter only by `person_id`. All records for persons in the cohort are included regardless of dates.
 
 In every mode, records are joined to the cohort table on `person_id`, so a person with several rows for the cohort (several cohort periods) contributes each of their records once **per cohort row** that it matches: with `PersonOnly`, once per cohort row of that person; with `PersonDate` / `PersonDateTime`, once per cohort period the record overlaps. This is intentional (each cohort period is analyzed as its own population), but it means counts, distributions and violation percentages weight such records accordingly.
-- **`"PersonDate"`**: Filter by `person_id` AND require that the record's date columns overlap with the cohort period (`cohort_start_date` to `cohort_end_date`). For tables with both start and end date columns (e.g., `drug_exposure_start_date` / `drug_exposure_end_date`), interval intersection logic is used so that partially overlapping records are included.
-- **`"PersonDateTime"`**: Same as `PersonDate`, but compares the record's start and end *datetime* columns (e.g., `drug_exposure_start_datetime` / `drug_exposure_end_datetime`) with `cohort_start_datetime` / `cohort_end_datetime`. Records whose start datetime is NULL are excluded, because their time within the day is unknown; no time of day is assumed for date-only values. Dates and datetimes are never mixed in one comparison. The check falls back to the `PersonDate` comparison of record dates with cohort dates when:
+- **`"PersonDate"`**: Filter by `person_id` AND require that the record's date columns overlap with the cohort period (the cohort dates, see below). For tables with both start and end date columns (e.g., `drug_exposure_start_date` / `drug_exposure_end_date`), interval intersection logic is used so that partially overlapping records are included.
+- **`"PersonDateTime"`**: Same as `PersonDate`, but compares the record's start and end *datetime* columns (e.g., `drug_exposure_start_datetime` / `drug_exposure_end_datetime`) with the cohort datetimes (see below). Records whose datetime is NULL are handled by `nullDatetimeRecords` (below); no time of day is assumed for date-only values, and dates and datetimes are never mixed in one comparison. The check falls back to the `PersonDate` comparison of record dates with cohort dates when:
     - the CDM table has no datetime columns (e.g., `DRUG_ERA`), or
-    - the cohort cannot support datetime filtering. At start-up the DQD checks that the cohort table has `cohort_start_datetime` and `cohort_end_datetime` columns and that every row of the cohort has both populated; otherwise it logs a warning with the counts and uses the date columns. Without this check, cohort rows with a NULL datetime would silently match no records.
+    - the cohort table has no usable datetimes (see below); a warning gives each cohort date column's type and counts. Without this check, cohort rows with a NULL datetime would silently match no records.
 
-  With `sqlOnly = TRUE` the database is not inspected: `PersonDateTime` is taken at face value, and the generated SQL requires populated `cohort_start_datetime` / `cohort_end_datetime` columns.
+## How the cohort's date and datetime columns are chosen
 
-In both date and datetime modes, a record with a NULL end value is treated as a single point in time at its start. In datetime mode this applies to the end **datetime**: a record with an end date but a NULL end datetime is treated as a point at its start datetime, even when its end date lies inside the cohort period. Such a record can therefore be included by `PersonDate` but excluded by `PersonDateTime` (datetime mode never falls back to the date for a single record, so that dates and datetimes are not mixed).
+The cohort columns are chosen by their **data type and content**, not by their names: `cohort_start_date` / `cohort_end_date` may be stored as DATE or as DATETIME / TIMESTAMP, and `cohort_start_datetime` / `cohort_end_datetime` may be absent, partly populated, DATE typed, or hold dates at midnight. When `cohortFilterType` is `PersonDate` or `PersonDateTime`, the DQD reads the type of each of these columns at start-up (see [Data types of the CDM columns](#data-types-of-the-cdm-columns) for how), counts per column the populated rows and the rows with a time of day other than midnight, and logs the choice:
+
+- **Cohort dates** (compared with record dates): `cohort_start_date` / `cohort_end_date` as stored when they are DATE typed; otherwise their date part, `CAST(... AS DATE)` (on Oracle, whose DATE type keeps the time of day, `TRUNC(...)`). Without this, a record dated on the cohort's first day would be compared with, for example, `2023-01-10 08:00` as `2023-01-10 00:00` and wrongly excluded.
+- **Cohort datetimes** (`PersonDateTime`; compared with record datetimes): the first pair that is datetime typed, populated for every cohort row, and has a time of day other than midnight in at least one row:
+    1. `cohort_start_datetime` / `cohort_end_datetime`
+    2. `cohort_start_date` / `cohort_end_date` (datetimes stored in the date columns)
+
+  A pair whose values are all at midnight is taken to hold dates. Without a qualifying pair, the check compares dates as in `PersonDate`.
+
+## Data types of the CDM columns
+
+The CDM's date and datetime columns are also used according to their actual types, read at start-up for the tables of the date-filtered checks and for `VISIT_OCCURRENCE` (logged as "Column types of ..."):
+
+- a `*_date` column stored as a datetime is compared on its date part;
+- a `*_datetime` column stored as DATE carries no time of day, so it is treated as absent and the table is compared on its dates.
+
+The types (of these columns and of the cohort's) are read without reading data:
+
+- BigQuery and DuckDB: from `INFORMATION_SCHEMA.COLUMNS`;
+- every other platform: from the JDBC driver's metadata for a `SELECT <columns> FROM <table> WHERE 1 = 0` query, which returns no rows. This gives the database's own type name (e.g. `date`, `datetime2`, `datetimeoffset`, `timestamptz`, `TIMESTAMP_NTZ`), so time-zone-aware types are recognized as datetimes. Only when the driver gives no type name is the R class of one fetched value used.
+
+Any type name other than DATE that contains TIME or STAMP is a datetime. On Oracle a DATE column is treated as a datetime, because Oracle's DATE keeps the time of day: its date part is taken with `TRUNC()`, and an Oracle DATE `cohort_start_date` / `cohort_end_date` holding times of day supplies the cohort datetimes. On DuckDB the date part of a `TIMESTAMPTZ` is taken through `TIMESTAMP`, which works whether or not the ICU extension is loaded. A column whose type cannot be read is taken to be of the type the CDM specifies.
+
+The cohort period filter has been run against PostgreSQL, SQL Server (DATETIME2, DATETIME, DATETIMEOFFSET), Oracle (including DATE columns holding times of day), open-source Spark (through the Hive JDBC driver), DuckDB and the BigQuery emulator, for cohort and CDM tables with DATE, naive and time-zone-aware datetime columns. Snowflake, Redshift and Synapse could not be run (there is no local emulator); they use the JDBC metadata route above.
+
+## BigQuery: TIMESTAMP, DATETIME and `datetimeTimeZone`
+
+BigQuery does not compare a TIMESTAMP with a DATE or a DATETIME (the query fails with "No matching signature for operator"), and OMOP instances on BigQuery differ: the OHDSI BigQuery DDL uses DATETIME for `*_datetime`, other CDMs (e.g. All of Us) use TIMESTAMP, and cohort tables may use either. A TIMESTAMP is an instant (stored in UTC), a DATETIME a local time without a time zone, so converting between them needs a time zone: `datetimeTimeZone`, an IANA name such as `"America/New_York"` (default `"UTC"`). Set it to the time zone in which the DATETIME values were recorded. On BigQuery the DQD then:
+
+- reads the column types from `INFORMATION_SCHEMA.COLUMNS` (a one-row query would be billed for a full column scan, and DATETIME and TIMESTAMP cannot be told apart in R);
+- takes the date of a TIMESTAMP cohort column in `datetimeTimeZone`, and checks its time of day there (a cohort stored as TIMESTAMPs at local midnight holds dates);
+- converts each cohort datetime to the type of the CDM column it is compared with (`DATETIME(x, tz)` or `TIMESTAMP(x, tz)`). Only the cohort side is converted, so the large CDM columns are compared as stored.
+
+Each conversion is logged once at start-up as a warning ("BigQuery TIMESTAMP / DATETIME conversion: ..."). `datetimeTimeZone` is not used on other platforms, which compare these types implicitly (in the database session's time zone for time-zone-aware types).
+
+With `sqlOnly = TRUE` the database is not inspected: the cohort dates are the date part of `cohort_start_date` / `cohort_end_date` (correct for either type), the CDM columns are taken to have the CDM's types, no BigQuery conversions are made, and `PersonDateTime` uses `cohort_start_datetime` / `cohort_end_datetime` as the cohort datetimes, which must then be populated datetimes when the generated SQL is run.
+
+In both date and datetime modes, a record with a NULL end value (and, in datetime mode, a NULL end date as well as end datetime) is treated as a single point in time at its start.
+
+## Records without a datetime in `PersonDateTime` mode
+
+A record whose datetime is NULL has a known day but an unknown time of day, so whether it overlapped the cohort period cannot be decided from its datetime. `nullDatetimeRecords` decides what happens to it:
+
+- **`"matchOnDate"`** (default): the record's **date** is compared with the cohort **dates** (above: `cohort_start_date` / `cohort_end_date`, or their date part when they are stored as datetimes), so the record is kept when it *could* have overlapped the cohort period. Each bound is decided separately: a NULL start datetime falls back to the start date, and a NULL end datetime falls back to the end date. A date is always compared with a cohort date and a datetime with a cohort datetime. No time of day such as `23:59:59` is assumed.
+- **`"exclude"`**: a record with a NULL start datetime is excluded, and a record with a start datetime but a NULL end datetime is treated as a point at its start datetime, even when its end date lies inside the cohort period. This is the strict behaviour of earlier versions. Such records can be included by `PersonDate` but excluded here.
+
+| Record | `matchOnDate` | `exclude` |
+|---|---|---|
+| start datetime present (and end datetime present, or no end column) | datetimes compared | datetimes compared |
+| start datetime NULL | start **date** vs the cohort end date (and vs the cohort start date when the table has no end column) | excluded |
+| end datetime NULL, end date present | end **date** vs the cohort start date | point at its start datetime |
+| end datetime and end date NULL | point at its start (datetime, or date when the start datetime is NULL) | point at its start datetime |
+
+Records kept by `"matchOnDate"` include every record on the cohort's days, so for a short cohort window (e.g. an intra-operative period) they can include values from before or after the window on the same day. The `numericStats` and `conceptStats` queries therefore return a 1 / 0 `date_fallback_match` column: 1 when at least one of the record's bounds was compared on its date because the datetime was NULL, otherwise 0 (always 0 with `PersonOnly`, `PersonDate`, `"exclude"`, or when `PersonDateTime` falls back to comparing dates). The `_stats.csv` and `_value_as_concept_stats.csv` files report it as `number_date_fallback` and `percent_date_fallback` (percentage of the group's records), so a high share can be spotted and the check re-run with `"exclude"` if needed. The person and visit denominators (`VISIT_OCCURRENCE`) use the same rule. The plausibility checks use the same filter; they do not report the flag.
+
+Day-level matching assumes that the record dates and the cohort dates follow the same convention. If the CDM's `*_date` columns are derived from the datetimes in a different time zone, a record near midnight can be matched to the neighbouring day.
+
+`nullDatetimeRecords` applies only to records. The cohort's own datetimes must still qualify as described above; otherwise the whole check falls back to the `PersonDate` comparison.
 
 The date and datetime columns used for each CDM table are defined in the configuration file `OMOP_CDMv{version}_Date_Columns.csv` (in `inst/csv`).
 
@@ -80,7 +139,7 @@ DataQualityDashboard::executeDqChecks(connectionDetails = connectionDetails,
                                     cohortDefinitionId = 123,
                                     cohortDatabaseSchema = "IBM_CCAE.results",
                                     cohortTableName = "cohort",
-                                    cohortFilterType = "PersonDate",
+                                    cohortFilterType = "PersonDate", # or "PersonDateTime" with nullDatetimeRecords = "matchOnDate" / "exclude"
                                     numThreads = numThreads,
                                     sqlOnly = sqlOnly,
                                     outputFolder = outputFolder,
@@ -98,8 +157,8 @@ DataQualityDashboard::executeDqChecks(connectionDetails = connectionDetails,
 When running concept-level checks (`conceptStats`, `numericStats`), the DQD can produce detailed statistics for measurement concepts. These checks:
 
 - Pull the raw rows for the concept set (filtered by cohort and `additionalSQLFilters`) into an **Andromeda** cache file (an on-disk DuckDB data store, Andromeda >= 1.0.0). The rows are then collected into R memory, where the summary statistics and drift metrics are computed, so the statistics are not computed on the CDM database (only the person and visit denominators are counted there). The monthly time stats are aggregated inside Andromeda.
-- Return both the record's date (`measurement_date`, from the table's required date column) and its datetime (`measurement_datetime`, as stored, NULL when absent; for tables without a datetime column, such as `DRUG_ERA`, it repeats the date). The table must be listed in `inst/csv/OMOP_CDMv{version}_Date_Columns.csv`; otherwise the check is recorded with an error naming the missing entry. Monthly time stats, drift, and `min_date` / `max_date` use the date, so no row is dropped or given an assumed time of day. Which records are included is decided by `cohortFilterType` (above).
-- Compute summary statistics in R (mean, median, percentiles, standard deviation, etc.) grouped by concept and unit. Visit counts ignore records with a NULL `visit_occurrence_id`. `percent_patients` and `percent_visits` use as denominator the persons and visits in `VISIT_OCCURRENCE`, restricted to the cohort when one is given and, for `PersonDate` / `PersonDateTime`, to visits overlapping the cohort period, compared in the same date or datetime mode as the check's own records. The numerator counts every person with a matching record, including records without a visit, so **`percent_patients` can exceed 100%** (for example when some persons have measurements but no visit in `VISIT_OCCURRENCE`). When the denominator is 0 (for example in `PersonDateTime` mode with `visit_start_datetime` not populated), the percentages are written as NA and a warning is logged.
+- Return both the record's date (`measurement_date`, from the table's required date column) and its datetime (`measurement_datetime`, as stored, NULL when absent; for tables without a datetime column, such as `DRUG_ERA`, it repeats the date). The table must be listed in `inst/csv/OMOP_CDMv{version}_Date_Columns.csv`; otherwise the check is recorded with an error naming the missing entry. Monthly time stats, drift, and `min_date` / `max_date` use the date, so no row is dropped or given an assumed time of day. Which records are included is decided by `cohortFilterType` and `nullDatetimeRecords` (above); the queries also return the `date_fallback_match` flag.
+- Compute summary statistics in R (mean, median, percentiles, standard deviation, etc.) grouped by concept and unit. Visit counts ignore records with a NULL `visit_occurrence_id`. `percent_patients` and `percent_visits` use as denominator the persons and visits in `VISIT_OCCURRENCE`, restricted to the cohort when one is given and, for `PersonDate` / `PersonDateTime`, to visits overlapping the cohort period, compared in the same date or datetime mode as the check's own records. The numerator counts every person with a matching record, including records without a visit, so **`percent_patients` can exceed 100%** (for example when some persons have measurements but no visit in `VISIT_OCCURRENCE`). When the denominator is 0 (for example in `PersonDateTime` mode with `nullDatetimeRecords = "exclude"` and `visit_start_datetime` not populated), the percentages are written as NA and a warning is logged. `number_date_fallback` / `percent_date_fallback` count the records matched on their date in `PersonDateTime` mode (see above).
 - Save results to CSV files in the output folder. Each file is named
 
   ```
@@ -138,7 +197,7 @@ With `sqlOnly = TRUE`, the `numericStats` and `conceptStats` SQL is written to `
 
 ## Resuming from the Andromeda cache
 
-Andromeda files (`<conceptName>_<cdmTable>_<checkName>[_unit<id>].andromeda`, named as above) are saved to the output folder. With `resume = TRUE` (the default argument of `executeDqChecks()`), a check whose cache file already exists loads it instead of re-running its query. The cache is keyed only by file name: if you change the SQL, the concept set, the cohort or `cohortFilterType`, or `additionalSQLFilters`, delete the corresponding `.andromeda` files or run with `resume = FALSE`, otherwise the stale rows are reused.
+Andromeda files (`<conceptName>_<cdmTable>_<checkName>[_unit<id>].andromeda`, named as above) are saved to the output folder. With `resume = TRUE` (the default argument of `executeDqChecks()`), a check whose cache file already exists loads it instead of re-running its query. The cache is keyed only by file name: if you change the SQL, the concept set, the cohort, `cohortFilterType`, `nullDatetimeRecords` or `additionalSQLFilters`, delete the corresponding `.andromeda` files or run with `resume = FALSE`, otherwise the stale rows are reused.
 
 # Additional SQL Filters
 

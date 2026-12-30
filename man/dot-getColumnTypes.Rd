@@ -20,8 +20,11 @@ As `.parseColumnTypes()`
 }
 \description{
 From INFORMATION_SCHEMA where `.columnTypesSql()` supports the dbms
-(BigQuery, DuckDB); otherwise from the R class of one fetched row (DATE
-arrives as `Date`, DATETIME / TIMESTAMP as `POSIXct`). A table that cannot
+(BigQuery, DuckDB); otherwise from the driver's type names for a
+`WHERE 1 = 0` query (`.queryColumnTypeNames()`), which recognizes
+time-zone-aware types such as DATETIMEOFFSET, with the R class of one
+fetched row as a last resort for a column without a type name. An Oracle
+DATE is classified as a datetime (it keeps the time of day). A table that cannot
 be inspected is left out, with a warning, so its columns are treated as of
 unknown type.
 }

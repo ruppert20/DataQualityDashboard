@@ -77,7 +77,11 @@ Cohorts and filters
 - The CDM date / datetime columns compared by the cohort period filter are
   also used by their actual types: a `*_date` column stored as a datetime is
   compared on its date part, and a `*_datetime` column stored as DATE is
-  treated as absent.
+  treated as absent. Column types are read from INFORMATION_SCHEMA on
+  BigQuery and DuckDB and from the JDBC driver's metadata for a query that
+  returns no rows elsewhere, so time-zone-aware types (e.g. SQL Server
+  DATETIMEOFFSET, PostgreSQL TIMESTAMPTZ) are recognized. An Oracle DATE
+  is treated as a datetime (its date part is taken with `TRUNC()`).
 - BigQuery: column types are read from `INFORMATION_SCHEMA.COLUMNS`, and
   because BigQuery cannot compare TIMESTAMP with DATE or DATETIME, cohort
   datetimes are converted to the type of the CDM column they are compared

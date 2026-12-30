@@ -67,7 +67,7 @@ In every mode, records are joined to the cohort table on `person_id`, so a perso
 
 ## How the cohort's date and datetime columns are chosen
 
-The cohort columns are chosen by their **data type and content**, not by their names: `cohort_start_date` / `cohort_end_date` may be stored as DATE or as DATETIME / TIMESTAMP, and `cohort_start_datetime` / `cohort_end_datetime` may be absent, partly populated, DATE typed, or hold dates at midnight. When `cohortFilterType` is `PersonDate` or `PersonDateTime`, the DQD reads the type of each of these columns at start-up (from one row of the cohort: R class `Date` for DATE, `POSIXct` for DATETIME / TIMESTAMP), counts per column the populated rows and the rows with a time of day other than midnight, and logs the choice:
+The cohort columns are chosen by their **data type and content**, not by their names: `cohort_start_date` / `cohort_end_date` may be stored as DATE or as DATETIME / TIMESTAMP, and `cohort_start_datetime` / `cohort_end_datetime` may be absent, partly populated, DATE typed, or hold dates at midnight. When `cohortFilterType` is `PersonDate` or `PersonDateTime`, the DQD reads the type of each of these columns at start-up (see [Data types of the CDM columns](#data-types-of-the-cdm-columns) for how), counts per column the populated rows and the rows with a time of day other than midnight, and logs the choice:
 
 - **Cohort dates** (compared with record dates): `cohort_start_date` / `cohort_end_date` as stored when they are DATE typed; otherwise their date part, `CAST(... AS DATE)` (on Oracle, whose DATE type keeps the time of day, `TRUNC(...)`). Without this, a record dated on the cohort's first day would be compared with, for example, `2023-01-10 08:00` as `2023-01-10 00:00` and wrongly excluded.
 - **Cohort datetimes** (`PersonDateTime`; compared with record datetimes): the first pair that is datetime typed, populated for every cohort row, and has a time of day other than midnight in at least one row:
@@ -83,7 +83,14 @@ The CDM's date and datetime columns are also used according to their actual type
 - a `*_date` column stored as a datetime is compared on its date part;
 - a `*_datetime` column stored as DATE carries no time of day, so it is treated as absent and the table is compared on its dates.
 
-The types come from `INFORMATION_SCHEMA.COLUMNS` on BigQuery (and DuckDB) and from one fetched row elsewhere. A column whose type cannot be read is taken to be of the type the CDM specifies.
+The types (of these columns and of the cohort's) are read without reading data:
+
+- BigQuery and DuckDB: from `INFORMATION_SCHEMA.COLUMNS`;
+- every other platform: from the JDBC driver's metadata for a `SELECT <columns> FROM <table> WHERE 1 = 0` query, which returns no rows. This gives the database's own type name (e.g. `date`, `datetime2`, `datetimeoffset`, `timestamptz`, `TIMESTAMP_NTZ`), so time-zone-aware types are recognized as datetimes. Only when the driver gives no type name is the R class of one fetched value used.
+
+Any type name other than DATE that contains TIME or STAMP is a datetime. On Oracle a DATE column is treated as a datetime, because Oracle's DATE keeps the time of day: its date part is taken with `TRUNC()`, and an Oracle DATE `cohort_start_date` / `cohort_end_date` holding times of day supplies the cohort datetimes. On DuckDB the date part of a `TIMESTAMPTZ` is taken through `TIMESTAMP`, which works whether or not the ICU extension is loaded. A column whose type cannot be read is taken to be of the type the CDM specifies.
+
+The cohort period filter has been run against PostgreSQL, SQL Server (DATETIME2, DATETIME, DATETIMEOFFSET), Oracle (including DATE columns holding times of day), open-source Spark (through the Hive JDBC driver), DuckDB and the BigQuery emulator, for cohort and CDM tables with DATE, naive and time-zone-aware datetime columns. Snowflake, Redshift and Synapse could not be run (there is no local emulator); they use the JDBC metadata route above.
 
 ## BigQuery: TIMESTAMP, DATETIME and `datetimeTimeZone`
 

@@ -25,5 +25,7 @@ unchanged by SqlRender, so only emitted for Oracle), and for a BigQuery
 TIMESTAMP, an instant whose date depends on the time zone
 (`CAST(DATETIME(x, '<timeZone>') AS DATE)`; BigQuery's `DATE(x, tz)` is not
 used because SqlRender rewrites it into invalid SQL).
+On DuckDB a TIMESTAMPTZ is cast through TIMESTAMP, because a direct cast to
+DATE needs the ICU extension.
 }
 \keyword{internal}

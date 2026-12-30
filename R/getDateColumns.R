@@ -237,11 +237,35 @@
   result
 }
 
+#' Database type names of the columns of a query, from the driver's result metadata
+#'
+#' The query is not translated; a `WHERE 1 = 0` query reads no rows.
+#'
+#' @param connection  A DatabaseConnector connection
+#' @param sql         The query
+#'
+#' @return Named character vector (lower-case column name) of type names, NA
+#'   where the driver gives none
+#'
+#' @keywords internal
+#'
+.queryColumnTypeNames <- function(connection, sql) {
+  res <- DatabaseConnector::dbSendQuery(connection, sql)
+  on.exit(DatabaseConnector::dbClearResult(res))
+  info <- DatabaseConnector::dbColumnInfo(res)
+  types <- if ("field.type" %in% names(info)) as.character(info$field.type) else rep(NA_character_, nrow(info))
+  types[!is.na(types) & trimws(types) == ""] <- NA_character_
+  stats::setNames(types, tolower(info$name))
+}
+
 #' Read the data types of table columns
 #'
 #' From INFORMATION_SCHEMA where `.columnTypesSql()` supports the dbms
-#' (BigQuery, DuckDB); otherwise from the R class of one fetched row (DATE
-#' arrives as `Date`, DATETIME / TIMESTAMP as `POSIXct`). A table that cannot
+#' (BigQuery, DuckDB); otherwise from the driver's type names for a
+#' `WHERE 1 = 0` query (`.queryColumnTypeNames()`), which recognizes
+#' time-zone-aware types such as DATETIMEOFFSET, with the R class of one
+#' fetched row as a last resort for a column without a type name. An Oracle
+#' DATE is classified as a datetime (it keeps the time of day). A table that cannot
 #' be inspected is left out, with a warning, so its columns are treated as of
 #' unknown type.
 #'
@@ -274,11 +298,27 @@
       if (length(present) == 0) {
         list()
       } else {
-        sample <- DatabaseConnector::querySql(connection, SqlRender::translate(
-          sprintf("SELECT TOP 1 %s FROM %s.%s;", paste(present, collapse = ", "), databaseSchema, tbl),
-          targetDialect = dbms), snakeCaseToCamelCase = FALSE)
-        names(sample) <- tolower(names(sample))
-        stats::setNames(lapply(present, function(cl) .classifyColumnType(rClass = class(sample[[cl]])[1])), present)
+        dbTypes <- .queryColumnTypeNames(connection, sprintf(
+          "SELECT %s FROM %s.%s WHERE 1 = 0", paste(present, collapse = ", "), databaseSchema, tbl))
+        colTypes <- stats::setNames(lapply(present, function(cl) {
+          t <- .classifyColumnType(dbType = unname(dbTypes[cl]))
+          # An Oracle DATE holds a time of day, so it is treated as a datetime (its date part is TRUNC'd)
+          if (identical(tolower(dbms), "oracle") && identical(t$dbType, "DATE")) t$type <- "datetime"
+          t
+        }), present)
+        unknown <- present[vapply(colTypes, function(t) t$type == "unknown", TRUE)]
+        if (length(unknown) > 0) {
+          # Last resort: the R class of a fetched value (DATE arrives as Date, most datetimes as POSIXct)
+          sample <- DatabaseConnector::querySql(connection, SqlRender::translate(
+            sprintf("SELECT TOP 1 %s FROM %s.%s;", paste(unknown, collapse = ", "), databaseSchema, tbl),
+            targetDialect = dbms), snakeCaseToCamelCase = FALSE)
+          names(sample) <- tolower(names(sample))
+          for (cl in unknown) {
+            byClass <- .classifyColumnType(rClass = class(sample[[cl]])[1])
+            colTypes[[cl]]$type <- byClass$type
+          }
+        }
+        colTypes
       }
     }, error = function(e) {
       ParallelLogger::logWarn(sprintf("Could not read the column types of %s.%s: %s",
@@ -358,6 +398,8 @@
 #' TIMESTAMP, an instant whose date depends on the time zone
 #' (`CAST(DATETIME(x, '<timeZone>') AS DATE)`; BigQuery's `DATE(x, tz)` is not
 #' used because SqlRender rewrites it into invalid SQL).
+#' On DuckDB a TIMESTAMPTZ is cast through TIMESTAMP, because a direct cast to
+#' DATE needs the ICU extension.
 #'
 #' @param expr      The column expression, e.g. "c.cohort_start_date"
 #' @param dbms      The target dbms
@@ -374,6 +416,10 @@
   if (dbms == "oracle") return(sprintf("TRUNC(%s)", expr))
   if (dbms == "bigquery" && identical(colType$dbType, "TIMESTAMP")) {
     return(sprintf("CAST(DATETIME(%s, '%s') AS DATE)", expr, timeZone))
+  }
+  if (dbms == "duckdb" && isTRUE(grepl("TIME ZONE|TIMESTAMPTZ", colType$dbType))) {
+    # Without the ICU extension loaded DuckDB cannot cast TIMESTAMPTZ to DATE directly
+    return(sprintf("CAST(CAST(%s AS TIMESTAMP) AS DATE)", expr))
   }
   sprintf("CAST(%s AS DATE)", expr)
 }
